@@ -2,7 +2,7 @@
 
 Personal Software Factory control plane for T3 Code.
 
-> **Template Repository**: Generic, zero-secret control-plane template for T3 Code. Click **Use this template** to create your own private `zstack-private` repository for personal projects, tasks, and curated memory. Never commit secrets, tokens, raw production logs, or customer PII.
+> **Public Repository**: Sanitized, zero-secret edition of `zstack` for T3 Code (full control plane, policies, roles, skills, CLI, dashboard, and generic engineering preferences; private project registries, active/archived task states, and credentials are omitted). Clone or fork directly and add your own `projects/<slug>/project.yaml` in a private workspace/remote. Never commit secrets, tokens, raw production logs, or customer PII.
 
 ## Structure
 
@@ -22,7 +22,8 @@ Personal Software Factory control plane for T3 Code.
 ## Quick CLI Reference
 
 ```bash
-./scripts/zstack active
+./scripts/zstack status
+./scripts/zstack active --live
 ./scripts/zstack init-task example-demo example "Task title"
 ./scripts/zstack next-request-id example-demo review-r1 sha-2194243d
 ./scripts/zstack check-receipt example-demo tasks/active/.../receipts/review.json --pinned-sha 2194243d --role reviewer
@@ -61,3 +62,4 @@ pause polling, change the interval, or sync immediately.
 Run `node --test tests/*.test.mjs` to test the watcher and private push CLI
 using a mock GitHub CLI, a local webhook receiver, and temporary Git repositories.
 The LaunchAgent validation runs on macOS.
+

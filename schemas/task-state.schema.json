@@ -17,49 +17,105 @@
     "open_risks"
   ],
   "properties": {
-    "schema_version": { "const": 1 },
-    "task_id": { "type": "string" },
-    "project_slug": { "type": "string" },
-    "title": { "type": "string" },
+    "schema_version": {
+      "const": 1
+    },
+    "task_id": {
+      "type": "string"
+    },
+    "project_slug": {
+      "type": "string"
+    },
+    "title": {
+      "type": "string"
+    },
     "kind": {
-      "enum": ["feature", "bug", "release", "review"]
+      "enum": [
+        "feature",
+        "bug",
+        "release",
+        "review"
+      ]
     },
     "priority": {
-      "enum": ["P0", "P1", "P2", "-"]
+      "enum": [
+        "P0",
+        "P1",
+        "P2",
+        "-"
+      ]
     },
     "severity": {
-      "type": ["string", "null"],
-      "enum": ["P0", "P1", "P2", "P3", null]
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "P0",
+        "P1",
+        "P2",
+        "P3",
+        null
+      ]
     },
     "owner": {
-      "enum": ["me", "team"]
+      "enum": [
+        "me",
+        "team"
+      ]
     },
     "bucket": {
-      "type": ["string", "null"],
-      "enum": ["must", "maybe", "team", null]
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "must",
+        "maybe",
+        "team",
+        null
+      ]
     },
     "source": {
-      "type": ["string", "null"]
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "depends_on": {
       "type": "array",
-      "items": { "type": "string" }
+      "items": {
+        "type": "string"
+      }
     },
     "has_migration": {
       "type": "boolean"
     },
     "release_id": {
-      "type": ["string", "null"]
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "checklist": {
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["id", "label", "done"],
+        "required": [
+          "id",
+          "label",
+          "done"
+        ],
         "properties": {
-          "id": { "type": "string" },
-          "label": { "type": "string" },
-          "done": { "type": "boolean" }
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "done": {
+            "type": "boolean"
+          }
         }
       }
     },
@@ -89,17 +145,44 @@
         "closed"
       ]
     },
-    "next_step": { "type": ["string", "null"] },
-    "created_at": { "type": "string" },
-    "updated_at": { "type": "string" },
-    "threads": { "type": "object" },
-    "pull_request": { "type": ["object", "null"] },
+    "next_step": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "created_at": {
+      "type": "string"
+    },
+    "updated_at": {
+      "type": "string"
+    },
+    "threads": {
+      "type": "object"
+    },
+    "pull_request": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "pull_requests": {
       "type": "array",
-      "items": { "type": "string" }
+      "items": {
+        "type": "string"
+      }
     },
-    "gates": { "type": "object" },
-    "idempotency_keys": { "type": "object" },
-    "open_risks": { "type": "array", "items": { "type": "string" } }
+    "gates": {
+      "type": "object"
+    },
+    "idempotency_keys": {
+      "type": "object"
+    },
+    "open_risks": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
   }
 }

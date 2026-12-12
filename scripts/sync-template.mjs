@@ -26,6 +26,8 @@ const WHITELIST_ENTRIES = [
   "CLAUDE.md",
   "README.md",
   ".gitignore",
+  ".ignore",
+  ".rgignore",
   "policies",
   "roles",
   "skills",
@@ -219,7 +221,7 @@ function transformReadme(content) {
   let out = content;
   out = out.replace(
     /> \*\*Private Repository\*\*:[^\n]*/,
-    `> **Template Repository**: Generic, zero-secret control-plane template for T3 Code. Click **Use this template** to create your own private \`zstack-private\` repository for personal projects, tasks, and curated memory. Never commit secrets, tokens, raw production logs, or customer PII.`
+    `> **Public Repository**: Sanitized, zero-secret edition of \`zstack\` for T3 Code (full control plane, policies, roles, skills, CLI, dashboard, and generic engineering preferences; private project registries, active/archived task states, and credentials are omitted). Clone or fork directly and add your own \`projects/<slug>/project.yaml\` in a private workspace/remote. Never commit secrets, tokens, raw production logs, or customer PII.`
   );
   if (!out.includes("sync-template")) {
     out = out.replace(
@@ -231,7 +233,15 @@ function transformReadme(content) {
 }
 
 function sanitizeText(relPath, content, replacements) {
-  let out = content;
+  // Omit explicitly private integration sections before applying the ordinary leak gate.
+  let out = content.replace(/^[ \t]*(?:\/\/|\*|<!--) @zstack-private-start(?: -->)?\n[\s\S]*?^[ \t]*(?:\/\/|\*|<!--) @zstack-private-end(?: -->)?\n/gm, "");
+  if (relPath === "schemas/task-state.schema.json") {
+    const schema = JSON.parse(out);
+    for (const [key, definition] of Object.entries(schema.properties)) {
+      if (definition.$comment === "@zstack-private") delete schema.properties[key];
+    }
+    out = JSON.stringify(schema, null, 2) + "\n";
+  }
   if (relPath === "scripts/guard-policy.mjs") {
     out = transformGuardPolicy(out);
   } else if (relPath === "README.md") {
@@ -303,10 +313,135 @@ function copyWhitelistedEntry(root, destRoot, relEntry, replacements, exportedFi
 
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
   const raw = fs.readFileSync(srcPath, "utf8");
+  if (raw.startsWith("// @zstack-private-file\n")) return;
   const normalizedRel = relEntry.split(path.sep).join("/");
   const sanitized = sanitizeText(normalizedRel, raw, replacements);
   fs.writeFileSync(destPath, sanitized, { encoding: "utf8", mode: stat.mode & 0o777 });
   exportedFiles.push({ path: normalizedRel, type: "file" });
+}
+
+const PRIVATE_UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i;
+
+function extractYamlBlocks(markdownText) {
+  const blocks = [];
+  const re = /```yaml\n([\s\S]*?)```/g;
+  let m;
+  while ((m = re.exec(markdownText)) !== null) {
+    const raw = m[1].trimEnd();
+    const field = (key) => {
+      const fm = raw.match(new RegExp(`^${key}:\\s*(?:"([^"]*)"|'([^']*)'|([^\\n]+))`, "m"));
+      return (fm?.[1] ?? fm?.[2] ?? fm?.[3] ?? "").trim();
+    };
+    blocks.push({
+      raw,
+      id: field("id"),
+      scope: field("scope"),
+      kind: field("kind"),
+      confidence: field("confidence"),
+      status: field("status"),
+      verified_at: field("verified_at"),
+      summary: field("summary"),
+    });
+  }
+  return blocks;
+}
+
+function isExportableMemoryBlock(blockText, { forbiddenPatterns }) {
+  if (PRIVATE_UUID_RE.test(blockText)) return false;
+  if (/飞书|多维表格|zstack-private|m2max|m5|muse-cluster/i.test(blockText)) return false;
+  for (const rule of forbiddenPatterns) {
+    rule.re.lastIndex = 0;
+    if (rule.re.test(blockText)) return false;
+  }
+  return true;
+}
+
+function exportSanitizedMemory(root, destRoot, { replacements, forbiddenPatterns, exportedFiles }) {
+  const sources = [
+    {
+      rel: "memory/preferences.md",
+      header: "# User Preferences\n\nDurable workflow and engineering preferences (sanitized generic subset exported from active operational experience). Changes here require explicit user confirmation (see `policies/memory-governance.md`).\n",
+      fallback: {
+        id: "mem-pref-0001",
+        scope: "global",
+        kind: "preference",
+        confidence: "verified",
+        status: "active",
+        verified_at: "2026-01-01",
+        summary:
+          "Default to high-autonomy delivery with independent fixed-SHA review and deterministic merge-gate; pause only for production mutations, destructive remote git operations, or 3 non-converging review rounds.",
+        raw: `id: "mem-pref-0001"\nscope: "global"\nkind: "preference"\nconfidence: "verified"\nsummary: "Default to high-autonomy delivery with independent fixed-SHA review and deterministic merge-gate; pause only for production mutations, destructive remote git operations, or 3 non-converging review rounds."\nsource: "public:default"\ncreated_at: "2026-01-01"\nverified_at: "2026-01-01"\nttl_days: 180\nstatus: "active"\nsuperseded_by: null`,
+      },
+    },
+    {
+      rel: "memory/facts/global.md",
+      header: "# Global Engineering & T3 Facts\n\nDurable cross-project engineering facts and pitfalls. Run `./scripts/zstack reindex` after edits.\n",
+      fallback: {
+        id: "mem-global-0001",
+        scope: "global",
+        kind: "fact",
+        confidence: "verified",
+        status: "active",
+        verified_at: "2026-01-01",
+        summary:
+          "Use watch_pull_request for external PR status transitions instead of polling with timers; reserve one-shot schedule_task fallbacks for long-running pre-PR implementation tasks.",
+        raw: `id: "mem-global-0001"\nscope: "global"\nkind: "fact"\nconfidence: "verified"\nsummary: "Use watch_pull_request for external PR status transitions instead of polling with timers; reserve one-shot schedule_task fallbacks for long-running pre-PR implementation tasks."\nsource: "public:default"\ncreated_at: "2026-01-01"\nverified_at: "2026-01-01"\nttl_days: 90\nstatus: "active"\nsuperseded_by: null`,
+      },
+    },
+  ];
+
+  const indexEntries = [];
+  for (const src of sources) {
+    const absSrc = path.join(root, src.rel);
+    const kept = [];
+    if (fs.existsSync(absSrc)) {
+      const blocks = extractYamlBlocks(fs.readFileSync(absSrc, "utf8"));
+      for (const b of blocks) {
+        if (b.status !== "active") continue;
+        if (b.scope && b.scope !== "global") continue;
+        let sanitizedRaw = b.raw;
+        for (const { re, replacement } of replacements) {
+          re.lastIndex = 0;
+          sanitizedRaw = sanitizedRaw.replace(re, replacement);
+        }
+        if (!isExportableMemoryBlock(sanitizedRaw, { forbiddenPatterns })) continue;
+        const reparsed = extractYamlBlocks("```yaml\n" + sanitizedRaw + "\n```")[0];
+        if (!reparsed?.id) continue;
+        kept.push({ ...reparsed, file: src.rel });
+      }
+    }
+    if (kept.length === 0) {
+      kept.push({ ...src.fallback, file: src.rel });
+    }
+    const body = [
+      src.header.trimEnd(),
+      "",
+      ...kept.flatMap((b) => ["```yaml", b.raw, "```", ""]),
+    ].join("\n");
+    const destPath = path.join(destRoot, src.rel);
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
+    fs.writeFileSync(destPath, body, "utf8");
+    exportedFiles.push({ path: src.rel, type: "sanitized-memory" });
+    indexEntries.push(...kept);
+  }
+
+  const today = new Date().toISOString().slice(0, 10);
+  const indexLines = [
+    "# Memory Index (Auto-generated by `./scripts/zstack reindex`)",
+    "",
+    `Last rebuilt: ${today} · Total entries: ${indexEntries.length}`,
+    "",
+    "| ID | Scope | Kind | Confidence | Status | Verified | Summary | Source File |",
+    "|---|---|---|---|---|---|---|---|",
+    ...indexEntries.map(
+      (e) =>
+        `| \`${e.id}\` | \`${e.scope || "global"}\` | ${e.kind || "fact"} | ${e.confidence || "verified"} | \`${e.status || "active"}\` | ${e.verified_at || today} | ${String(e.summary || "").replace(/\|/g, "\\|")} | \`${e.file}\` |`
+    ),
+    "",
+  ];
+  const indexDest = path.join(destRoot, "memory/INDEX.md");
+  fs.writeFileSync(indexDest, indexLines.join("\n"), "utf8");
+  exportedFiles.push({ path: "memory/INDEX.md", type: "sanitized-memory" });
 }
 
 function writeSkeletonFiles(destRoot, exportedFiles) {
@@ -340,7 +475,7 @@ capabilities:
     allowed: true
     requires_worktree: true
     default_provider: "codex"
-    default_model: "gpt-6.2-sol"
+    default_model: "gpt-6.3-astra"
   review:
     allowed: true
     independent_thread_required: true
@@ -365,64 +500,10 @@ zstack_sops: []
 `,
     },
     {
-      rel: "memory/preferences.md",
-      content: `# User Preferences
-
-Durable workflow preferences. Changes here require explicit user confirmation (see \`policies/memory-governance.md\`).
-
-\`\`\`yaml
-id: "mem-pref-0001"
-scope: "global"
-kind: "preference"
-confidence: "verified"
-summary: "Default to high-autonomy delivery with independent fixed-SHA review and deterministic merge-gate; pause only for production mutations, destructive remote git operations, or 3 non-converging review rounds."
-source: "template:default"
-created_at: "2026-01-01"
-verified_at: "2026-01-01"
-ttl_days: 180
-status: "active"
-superseded_by: null
-\`\`\`
-`,
-    },
-    {
-      rel: "memory/facts/global.md",
-      content: `# Global Engineering & T3 Facts
-
-Record durable cross-project facts and pitfalls here, then run \`./scripts/zstack reindex\`.
-
-\`\`\`yaml
-id: "mem-global-0001"
-scope: "global"
-kind: "fact"
-confidence: "verified"
-summary: "Use watch_pull_request for external PR status transitions instead of polling with timers; reserve one-shot schedule_task fallbacks for long-running pre-PR implementation tasks."
-source: "template:default"
-created_at: "2026-01-01"
-verified_at: "2026-01-01"
-ttl_days: 90
-status: "active"
-superseded_by: null
-\`\`\`
-`,
-    },
-    {
-      rel: "memory/INDEX.md",
-      content: `# Memory Index (Auto-generated by \`./scripts/zstack reindex\`)
-
-Last rebuilt: 2026-01-01 · Total entries: 2
-
-| ID | Scope | Kind | Confidence | Status | Verified | Summary | Source File |
-|---|---|---|---|---|---|---|---|
-| \`mem-pref-0001\` | \`global\` | preference | verified | \`active\` | 2026-01-01 | Default to high-autonomy delivery with independent fixed-SHA review and deterministic merge-gate; pause only for production mutations, destructive remote git operations, or 3 non-converging review rounds. | \`memory/preferences.md\` |
-| \`mem-global-0001\` | \`global\` | fact | verified | \`active\` | 2026-01-01 | Use watch_pull_request for external PR status transitions instead of polling with timers; reserve one-shot schedule_task fallbacks for long-running pre-PR implementation tasks. | \`memory/facts/global.md\` |
-`,
-    },
-    {
       rel: "tasks/BOARD.md",
       content: `# Local Task Board (Auto-generated by \`./scripts/zstack board\`)
 
-> Scope: Track active code features and bug-fix tasks only. Run \`./scripts/zstack board\` to rebuild from \`tasks/active/*/state.json\`.
+> Scope: Track active code features and bug-fix tasks only. Run \`./scripts/zstack status\` for a fast live summary or \`./scripts/zstack board\` to rebuild from \`tasks/active/*/state.json\`.
 > Active: 0 · Archived: 0 · Backlog: [BACKLOG.md](./BACKLOG.md)
 
 ## 开发中 (In Progress) (0)
@@ -634,7 +715,7 @@ function publishToRemote(stagingDir, { root, remoteUrl, branch, message, secretR
     execGit(["config", "user.name", userName], { cwd: repoTempDir });
     execGit(["config", "user.email", userEmail], { cwd: repoTempDir });
 
-    const commitMsg = message || "chore(template): sync sanitized zstack template";
+    const commitMsg = message || "chore(public): sync sanitized zstack repository";
     execGit(["commit", "-m", commitMsg], { cwd: repoTempDir });
     const commitSha = execGit(["rev-parse", "HEAD"], { cwd: repoTempDir });
     execGit(["push", "-u", "origin", branch], { cwd: repoTempDir, retries: 3 });
@@ -655,6 +736,7 @@ export async function runSyncTemplate(rawArgs, { root = DEFAULT_ROOT, secretRule
     for (const entry of WHITELIST_ENTRIES) {
       copyWhitelistedEntry(root, stagingDir, entry, replacements, exportedFiles);
     }
+    exportSanitizedMemory(root, stagingDir, { replacements, forbiddenPatterns, exportedFiles });
     writeSkeletonFiles(stagingDir, exportedFiles);
 
     const leakGate = runLeakGate(stagingDir, { secretRules, forbiddenPatterns });

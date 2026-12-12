@@ -3,7 +3,8 @@
  * zstack thin control-plane CLI (zero external dependencies, Node >= 20 ESM).
  *
  * Commands:
- *   active
+ *   status [--json] [--all]
+ *   active [--live]
  *   board
  *   init-task <task-id> <project-slug> <title> [--priority P0|P1|P2] [--phase <phase>] [--kind feature|bug|release|review] [--severity P0|P1|P2|P3] [--owner me|team] [--bucket must|maybe|team] [--source <text>] [--depends-on <id,id>] [--has-migration] [--release-id <id>] [--lease-minutes <n>] [--pr <url>] [--next|--next-step <text>]
  *   set-phase <task-id> <phase> [--next|--next-step <text>] [--pr <url>] [--priority P0|P1|P2] [--kind <kind>] [--severity <sev>] [--owner <owner>] [--bucket <bucket>] [--depends-on <id,id>] [--has-migration]
@@ -11,7 +12,9 @@
  *   archive-task <task-id> [reason]
  *   next-request-id <task-id> <step> <key>
  *   append-event <task-id> <type> [json-payload]
+ *   ingest-receipt <task-id> <step> [--from-file <path>] [--head-sha <sha>] [--pr-url <url>] [--phase <phase>] [--next-step <text>] [--bind-role <role> --thread-id <id>]
  *   check-receipt <task-id> <receipt-path> [--pinned-sha <sha>] [--role <role>]
+ *   waive-finding <task-id> <finding-id> --reason <text> [--approved-by <ref>]
  *   merge-gate <task-id>
  *   check-secrets [paths...]
  *   push-private [--remote <name>] [--branch <name>] [--dry-run]
@@ -21,6 +24,7 @@
  *   sync-template [--dry-run] [--out <dir>] [--push] [--remote <url_or_name>]
  */
 
+import { isDeepStrictEqual } from "node:util";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,12 +36,16 @@ import {
   ALLOWED_SEVERITIES,
   DEFAULT_LEASE_MINUTES,
   archiveTaskDirectory,
+  buildStatusSummary,
   defaultReleaseChecklist,
   detectMigration,
+  formatStatusText,
   getPrUrls,
   inferBucket,
   inferKind,
   inferOwner,
+  isSafeTaskId,
+  writeAtomicJson,
   inferSeverity,
   listActiveTaskStates,
   nowIso,
@@ -92,8 +100,23 @@ function readProjectMergePolicy(slug) {
   };
 }
 
-function cmdActive() {
-  const rows = listActiveTaskStates(ROOT).map((s) => {
+function cmdStatus(rawArgs = []) {
+  const asJson = rawArgs.includes("--json");
+  const includeAll = rawArgs.includes("--all");
+  const summary = buildStatusSummary(ROOT, { includeAll });
+  if (asJson) {
+    console.log(JSON.stringify(summary, null, 2));
+    return;
+  }
+  process.stdout.write(formatStatusText(summary, { includeAll }));
+}
+
+function cmdActive(rawArgs = []) {
+  const liveOnly = rawArgs.includes("--live");
+  const states = liveOnly
+    ? listActiveTaskStates(ROOT).filter((s) => s.phase !== "backlog")
+    : listActiveTaskStates(ROOT);
+  const rows = states.map((s) => {
     const kind = inferKind(s);
     return {
       task_id: s.task_id,
@@ -205,7 +228,7 @@ function validateTaskOpts(opts) {
   }
 }
 
-function cmdInitTask(args) {
+function cmdInitTask(args, feedback) {
   const { positional, opts } = parseTaskFlags(args);
   validateTaskOpts(opts);
   const [taskId, projectSlug, ...titleParts] = positional;
@@ -223,7 +246,6 @@ function cmdInitTask(args) {
   if (fs.existsSync(dir)) {
     fail(`Task directory already exists: ${dir}`);
   }
-  fs.mkdirSync(path.join(dir, "receipts"), { recursive: true });
 
   const ts = nowIso();
   const kind = opts.kind || "feature";
@@ -234,6 +256,7 @@ function cmdInitTask(args) {
   const owner = opts.owner || (bucket === "team" ? "team" : "me");
 
   const state = {
+    ...feedback,
     schema_version: 1,
     task_id: taskId,
     project_slug: projectSlug,
@@ -285,23 +308,26 @@ function cmdInitTask(args) {
     open_risks: [],
   };
 
-  fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(state, null, 2) + "\n", "utf8");
-  appendEventRecord(taskId, "task_initialized", {
-    project_slug: projectSlug,
-    kind,
-    title,
-    priority: state.priority,
-    ...(severity ? { severity } : {}),
-    owner,
-    ...(bucket ? { bucket } : {}),
-    phase: state.phase,
-    merge_policy: mergePolicy,
-  });
+  const activeRoot = path.dirname(dir);
+  fs.mkdirSync(activeRoot, { recursive: true });
+  const stage = fs.mkdtempSync(path.join(path.dirname(activeRoot), ".init-"));
+  try {
+    fs.mkdirSync(path.join(stage, "receipts"));
+    writeAtomicJson(path.join(stage, "state.json"), state);
+    fs.writeFileSync(path.join(stage, "events.jsonl"), JSON.stringify({
+      ts, type: "task_initialized", project_slug: projectSlug, kind, title, priority: state.priority,
+      ...(severity ? { severity } : {}), owner, ...(bucket ? { bucket } : {}), phase, merge_policy: mergePolicy,
+    }) + "\n");
+    fs.renameSync(stage, dir);
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true });
+  }
+  if (feedback) return path.join(dir, "state.json");
   rebuildBoard(ROOT);
   console.log(JSON.stringify({ ok: true, task_id: taskId, path: path.join(dir, "state.json") }, null, 2));
 }
 
-function cmdSetPhase(args) {
+async function cmdSetPhase(args, remind) {
   const { positional, opts } = parseTaskFlags(args);
   const [taskId, phase] = positional;
   if (!taskId || !phase) {
@@ -336,6 +362,7 @@ function cmdSetPhase(args) {
   }
   writeTaskState(statePath, state);
   appendEventRecord(taskId, "phase_updated", { from: prevPhase, to: phase, next_step: state.next_step });
+  if (state.feedback_reply && prevPhase !== phase) await remind?.(statePath);
   rebuildBoard(ROOT);
   console.log(JSON.stringify({ ok: true, task_id: taskId, from: prevPhase, to: phase }, null, 2));
 }
@@ -358,12 +385,24 @@ function cmdBindThread(args) {
   opts.provider ??= provider;
   opts.model ??= model;
   opts.note ??= note;
+  const { statePath, state } = readTaskState(taskId);
+  const { record, updatedExisting } = bindThread(state, role, threadId, opts);
+  writeTaskState(statePath, state);
+  const eventPayload = { role, thread_id: threadId };
+  if (opts.provider !== undefined) eventPayload.provider = opts.provider;
+  if (opts.model !== undefined) eventPayload.model = opts.model;
+  if (opts.note !== undefined) eventPayload.note = opts.note;
+  appendEventRecord(taskId, "thread_bound", eventPayload);
+  rebuildBoard(ROOT);
+  console.log(JSON.stringify({ ok: true, task_id: taskId, role, thread_id: threadId, updated_existing: updatedExisting, record }, null, 2));
+}
+
+function bindThread(state, role, threadId, opts) {
   const allowedRoles = new Set(["implementer", "reviewer", "investigator", "merger"]);
   if (!allowedRoles.has(role)) {
     fail(`Invalid role "${role}". Allowed: implementer | reviewer | investigator | merger`);
   }
 
-  const { statePath, state } = readTaskState(taskId);
   if (!state.threads || typeof state.threads !== "object") {
     state.threads = { implementer: null, reviewers: [], investigators: [], merger: null };
   }
@@ -372,6 +411,7 @@ function cmdBindThread(args) {
   const buildRecord = (existing) => {
     const base = existing && existing.thread_id === threadId ? { ...existing } : {};
     base.thread_id = threadId;
+    if (base.callback_expected === false) delete base.callback_expected;
     if (opts.provider !== undefined) base.provider = opts.provider;
     if (opts.model !== undefined) base.model = opts.model;
     if (opts.note !== undefined) base.note = opts.note;
@@ -399,23 +439,17 @@ function cmdBindThread(args) {
     }
   }
 
-  writeTaskState(statePath, state);
-  const eventPayload = { role, thread_id: threadId };
-  if (opts.provider !== undefined) eventPayload.provider = opts.provider;
-  if (opts.model !== undefined) eventPayload.model = opts.model;
-  if (opts.note !== undefined) eventPayload.note = opts.note;
-  appendEventRecord(taskId, "thread_bound", eventPayload);
-  rebuildBoard(ROOT);
-  console.log(JSON.stringify({ ok: true, task_id: taskId, role, thread_id: threadId, updated_existing: updatedExisting, record }, null, 2));
+  return { record, updatedExisting };
 }
 
-function cmdArchiveTask(args) {
+async function cmdArchiveTask(args, remind) {
   const [taskId, ...reasonParts] = args;
   const reason = reasonParts.join(" ").trim() || "completed";
   if (!taskId) {
     fail("Usage: zstack archive-task <task-id> [reason]");
   }
   const result = archiveTaskDirectory(ROOT, taskId, reason);
+  await remind?.(path.join(ROOT, result.archived_to, "state.json"));
   rebuildBoard(ROOT);
   console.log(JSON.stringify({ ok: true, ...result }, null, 2));
 }
@@ -485,6 +519,19 @@ function cmdCheckReceipt(args) {
     fail(`Invalid JSON in receipt: ${e.message}`);
   }
 
+  validateReceipt(receipt, taskId, pinnedSha, expectedRole);
+  const ge = receipt.git_evidence;
+  const prUrls = getPrUrls(state);
+  const prUrl = state.pull_request?.url || (prUrls.length === 1 ? prUrls[0] : null)
+    || (prUrls.length === 0 ? ge.pr_url : null);
+  if (prUrl && (!ge.pr_url || ge.pr_url === prUrl) && state.pull_request?.head_sha !== ge.head_sha) {
+    state.pull_request = { ...state.pull_request, url: prUrl, head_sha: ge.head_sha };
+    writeTaskState(statePath, state);
+  }
+  console.log(JSON.stringify({ ok: true, task_id: taskId, role: receipt.role, status: receipt.status, head_sha: ge.head_sha }, null, 2));
+}
+
+function validateReceipt(receipt, taskId, pinnedSha, expectedRole) {
   const errors = [];
   const requiredTop = [
     "contract_version",
@@ -545,14 +592,178 @@ function cmdCheckReceipt(args) {
     console.log(JSON.stringify({ ok: false, errors }, null, 2));
     process.exit(1);
   }
-  const prUrls = getPrUrls(state);
-  const prUrl = state.pull_request?.url || (prUrls.length === 1 ? prUrls[0] : null)
-    || (prUrls.length === 0 ? ge.pr_url : null);
-  if (prUrl && (!ge.pr_url || ge.pr_url === prUrl) && state.pull_request?.head_sha !== ge.head_sha) {
-    state.pull_request = { ...state.pull_request, url: prUrl, head_sha: ge.head_sha };
-    writeTaskState(statePath, state);
+
+}
+
+// The receipt contract uses this subset of JSON Schema. Read the same schema
+// passed to T3 so field names, enums, and required evidence stay in sync.
+function validateShape(value, schema, field = "receipt") {
+  const type = value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+  const types = [].concat(schema.type || []);
+  if (types.length && !types.includes(type) && !(types.includes("integer") && Number.isInteger(value))) {
+    fail(`Invalid type at ${field}`);
   }
-  console.log(JSON.stringify({ ok: true, task_id: taskId, role: receipt.role, status: receipt.status, head_sha: ge.head_sha }, null, 2));
+  if (schema.enum && !schema.enum.includes(value)) fail(`Invalid value at ${field}`);
+  if ("const" in schema && value !== schema.const) fail(`Unexpected value at ${field}`);
+  if (("minimum" in schema && value < schema.minimum) || ("minLength" in schema && value.length < schema.minLength)) fail(`Value too small at ${field}`);
+  if (type === "array") value.forEach((item, i) => validateShape(item, schema.items, `${field}[${i}]`));
+  if (type === "object") {
+    for (const key of schema.required || []) {
+      if (!Object.hasOwn(value, key)) fail(`Missing ${field}.${key}`);
+    }
+    for (const [key, item] of Object.entries(value)) {
+      if (Object.hasOwn(schema.properties || {}, key)) validateShape(item, schema.properties[key], `${field}.${key}`);
+      else if (schema.additionalProperties === false) fail(`Unexpected ${field}.${key}`);
+    }
+  }
+}
+
+async function cmdIngestReceipt([taskId, step, ...flags], remind) {
+  if (!isSafeTaskId(taskId) || !/^[\w-][\w.-]{0,119}$/.test(step || "")) {
+    fail("Usage: ingest-receipt <task-id> <step> [--from-file <path>] [options]");
+  }
+  const allowed = ["from-file", "head-sha", "pr-url", "phase", "next-step", "bind-role", "thread-id", "provider", "model", "note", "reviewer-thread-id", "role"];
+  const opts = {};
+  for (let i = 0; i < flags.length; i += 2) {
+    const name = flags[i].slice(2);
+    if (!flags[i].startsWith("--") || !allowed.includes(name) || Object.hasOwn(opts, name) ||
+        !flags[i + 1] || flags[i + 1].startsWith("--")) fail(`Invalid option: ${flags[i]}`);
+    opts[name] = flags[i + 1];
+  }
+  const role = opts["bind-role"];
+  const threadId = opts["thread-id"];
+  if (Boolean(role) !== Boolean(threadId) || (!role && (opts.provider || opts.model || opts.note))) {
+    fail("Thread binding requires --bind-role and --thread-id");
+  }
+  if (opts.phase && !ALLOWED_PHASES.has(opts.phase)) fail("Invalid phase");
+  const input = JSON.parse(fs.readFileSync(opts["from-file"] || 0, "utf8"));
+  const output = input?.output ?? input?.structuredContent?.output ?? input;
+  const receipt = typeof output === "string" ? JSON.parse(output) : output;
+  validateShape(receipt, JSON.parse(fs.readFileSync(path.join(ROOT, "schemas/worker-receipt.schema.json"), "utf8")));
+  if (receipt.step_id !== step) fail("Receipt step_id mismatch");
+
+  const lock = path.join(taskDir(taskId), ".ingest-lock");
+  fs.writeFileSync(lock, String(process.pid), { flag: "wx" });
+  process.once("exit", () => fs.rmSync(lock, { force: true }));
+  const { state, statePath } = readTaskState(taskId);
+  const dest = path.join(taskDir(taskId), "receipts", step + ".json");
+  const receiptPath = path.relative(ROOT, dest);
+  const originalImplementer = state.threads?.implementer?.thread_id;
+  const review = receipt.role === "reviewer";
+  const pin = opts["head-sha"] || (review && state.pull_request?.head_sha);
+  if (review && !/^[a-f0-9]{40}$/i.test(pin || "")) fail("Reviewer requires a pinned head SHA");
+  validateReceipt(receipt, taskId, pin, opts.role);
+  const eventsPath = path.join(taskDir(taskId), "events.jsonl");
+  if (fs.existsSync(dest)) {
+    if (!isDeepStrictEqual(JSON.parse(fs.readFileSync(dest, "utf8")), receipt)) fail("Step already has a different receipt");
+    const events = fs.existsSync(eventsPath) ? fs.readFileSync(eventsPath, "utf8").trim().split("\n") : [];
+    if (events.some(line => {
+      if (!line) return false;
+      const event = JSON.parse(line);
+      return event.type === "receipt_ingested" && event.receipt_path === receiptPath;
+    })) {
+      rebuildBoard(ROOT);
+      console.log(JSON.stringify({ ok: true, receipt_path: receiptPath, already_ingested: true }));
+      return;
+    }
+  }
+  const head = receipt.git_evidence.head_sha;
+  const updatePr = review || opts["pr-url"] || opts["head-sha"];
+  const previousUrl = state.pull_request?.url;
+  const url = updatePr && (opts["pr-url"] || previousUrl || receipt.git_evidence.pr_url);
+  if (review && !url) fail("Reviewer requires a target PR URL");
+  if (opts["head-sha"] && !url) fail("--head-sha requires a target PR URL");
+  if (url && receipt.git_evidence.pr_url && receipt.git_evidence.pr_url !== url) fail("Receipt PR mismatch");
+  if (url) {
+    state.pull_request = { ...state.pull_request, url, head_sha: head };
+    state.pull_requests = [...new Set([...(state.pull_requests || []), url])];
+  }
+  if (role) bindThread(state, role, threadId, opts);
+  state.gates ??= {};
+  if (review) {
+    const reviewers = state.threads?.reviewers || [];
+    const reviewerId = opts["reviewer-thread-id"] || (role === "reviewer" && threadId) ||
+      (reviewers.length === 1 && reviewers[0].thread_id);
+    if (!reviewerId || reviewerId === originalImplementer || !reviewers.some(r => r.thread_id === reviewerId) || reviewerId === state.threads?.implementer?.thread_id) {
+      fail("Identify an independent bound reviewer with --reviewer-thread-id or --bind-role reviewer --thread-id");
+    }
+    reviewers.find(r => r.thread_id === reviewerId).callback_expected = false;
+    state.gates.independent_review_pass = { satisfied: receipt.status === "pass", verified_head_sha: head,
+      reviewer_thread_id: reviewerId, receipt_path: receiptPath };
+  } else if (url && state.gates.independent_review_pass && (previousUrl !== url || state.gates.independent_review_pass.verified_head_sha !== head)) {
+    state.gates.independent_review_pass.satisfied = false;
+  }
+  const phaseChanged = opts.phase && state.phase !== opts.phase;
+  if (opts.phase) state.phase = opts.phase;
+  if (opts["next-step"]) state.next_step = opts["next-step"];
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  writeAtomicJson(dest, receipt);
+  state.updated_at = nowIso();
+  writeAtomicJson(statePath, state);
+  appendEventRecord(taskId, "receipt_ingested", { step_id: step, role: receipt.role, status: receipt.status,
+    head_sha: head, phase: state.phase, receipt_path: receiptPath, bound_thread_id: threadId });
+  if (phaseChanged && state.feedback_reply) await remind?.(statePath);
+  rebuildBoard(ROOT);
+  console.log(JSON.stringify({ ok: true, receipt_path: receiptPath, head_sha: head, status: receipt.status }));
+}
+
+function cmdWaiveFinding(args) {
+  const [taskId, findingId, ...rest] = args;
+  let reason = null;
+  let approvedBy = "user";
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] === "--reason") reason = rest[++i];
+    else if (rest[i] === "--approved-by") approvedBy = rest[++i];
+  }
+  if (!taskId || !findingId || !reason) {
+    fail("Usage: zstack waive-finding <task-id> <finding-id> --reason <text> [--approved-by <ref>]");
+  }
+  const { statePath, state } = readTaskState(taskId);
+  const pr = state.pull_request;
+  const revGate = state.gates?.independent_review_pass;
+  if (!pr?.head_sha || !revGate?.receipt_path) {
+    fail("Task must have pull_request.head_sha and a bound review receipt");
+  }
+  if (revGate.verified_head_sha !== pr.head_sha) {
+    fail(`Reviewed SHA (${revGate.verified_head_sha}) !== PR head_sha (${pr.head_sha})`);
+  }
+  const absReceipt = path.resolve(ROOT, revGate.receipt_path);
+  const receipt = JSON.parse(fs.readFileSync(absReceipt, "utf8"));
+  const target = (receipt.findings || []).find((f) => f.id === findingId);
+  if (!target && !(receipt.status === "needs_human" && (receipt.findings || []).length === 0)) {
+    fail(`Finding ${findingId} not found in ${revGate.receipt_path}`);
+  }
+
+  state.gates.review_waivers ??= [];
+  const existingIdx = state.gates.review_waivers.findIndex(
+    (w) => w.finding_id === findingId && w.head_sha === pr.head_sha
+  );
+  const entry = {
+    finding_id: findingId,
+    head_sha: pr.head_sha,
+    reason,
+    approved_by: approvedBy,
+    waived_at: nowIso(),
+  };
+  if (existingIdx >= 0) state.gates.review_waivers[existingIdx] = entry;
+  else state.gates.review_waivers.push(entry);
+
+  const waivedIds = new Set(
+    state.gates.review_waivers.filter((w) => w.head_sha === pr.head_sha).map((w) => w.finding_id)
+  );
+  const remaining = (receipt.findings || []).filter(
+    (f) => f.status === "open" && (f.severity === "blocker" || f.severity === "major") && !waivedIds.has(f.id)
+  );
+  if (remaining.length === 0 && (receipt.status === "pass" || receipt.status === "changes_requested" || receipt.status === "needs_human")) {
+    state.gates.independent_review_pass.satisfied = true;
+    state.phase = "ready_to_merge";
+    state.next_step = `Finding/Disposition ${findingId} 已获批豁免，准备执行 merge-gate 并合并`;
+  }
+  state.updated_at = nowIso();
+  writeAtomicJson(statePath, state);
+  appendEventRecord(taskId, "finding_waived", entry);
+  rebuildBoard(ROOT);
+  console.log(JSON.stringify({ ok: true, waiver: entry, remaining_open_blocking: remaining.length, gate_satisfied: state.gates.independent_review_pass.satisfied }));
 }
 
 function cmdMergeGate(args) {
@@ -589,14 +800,22 @@ function cmdMergeGate(args) {
         errors.push(`Referenced review receipt not found: ${revGate.receipt_path}`);
       } else {
         const receipt = JSON.parse(fs.readFileSync(absReceipt, "utf8"));
-        if (receipt.status !== "pass") errors.push(`Review receipt status is "${receipt.status}", expected "pass"`);
+        const waivedIds = new Set(
+          (state.gates?.review_waivers || [])
+            .filter((w) => !pr || w.head_sha === pr.head_sha)
+            .map((w) => w.finding_id)
+        );
+        const openBlocking = (receipt.findings || []).filter(
+          (f) => f.status === "open" && (f.severity === "blocker" || f.severity === "major") && !waivedIds.has(f.id)
+        );
+        const allWaived = (receipt.status === "changes_requested" || receipt.status === "needs_human") && waivedIds.size > 0 && openBlocking.length === 0;
+        if (receipt.status !== "pass" && !allWaived) {
+          errors.push(`Review receipt status is "${receipt.status}", expected "pass"`);
+        }
         if (receipt.role !== "reviewer") errors.push(`Review receipt role is "${receipt.role}", expected "reviewer"`);
         if (pr && receipt.git_evidence?.head_sha !== pr.head_sha) {
           errors.push(`Review receipt head_sha (${receipt.git_evidence?.head_sha}) !== PR head_sha (${pr.head_sha})`);
         }
-        const openBlocking = (receipt.findings || []).filter(
-          (f) => f.status === "open" && (f.severity === "blocker" || f.severity === "major")
-        );
         if (openBlocking.length > 0) errors.push(`Review receipt still has ${openBlocking.length} open blocker/major findings`);
       }
     }
@@ -768,8 +987,11 @@ function cmdReindex() {
 
 const [cmd, ...rest] = process.argv.slice(2);
 switch (cmd) {
+  case "status":
+    cmdStatus(rest);
+    break;
   case "active":
-    cmdActive();
+    cmdActive(rest);
     break;
   case "board":
     cmdBoard();
@@ -778,13 +1000,14 @@ switch (cmd) {
     cmdInitTask(rest);
     break;
   case "set-phase":
-    cmdSetPhase(rest);
+  case "ingest-receipt":
+  case "archive-task": {
+    const change = { "set-phase": cmdSetPhase, "archive-task": cmdArchiveTask, "ingest-receipt": cmdIngestReceipt }[cmd];
+    await change(rest);
     break;
+  }
   case "bind-thread":
     cmdBindThread(rest);
-    break;
-  case "archive-task":
-    cmdArchiveTask(rest);
     break;
   case "next-request-id":
     cmdNextRequestId(rest);
@@ -794,6 +1017,9 @@ switch (cmd) {
     break;
   case "check-receipt":
     cmdCheckReceipt(rest);
+    break;
+  case "waive-finding":
+    cmdWaiveFinding(rest);
     break;
   case "merge-gate":
     cmdMergeGate(rest);
@@ -834,6 +1060,8 @@ switch (cmd) {
     await runSyncTemplate(rest, { root: ROOT, secretRules: SECRET_RULES });
     break;
   }
-  default:
-    fail("Unknown command. Available: active | board | init-task | set-phase | bind-thread | archive-task | next-request-id | append-event | check-receipt | merge-gate | check-secrets | push-private | reindex | serve | daemon | sync-template");
+  default: {
+    let available = "status | active | board | init-task | set-phase | bind-thread | archive-task | next-request-id | append-event | ingest-receipt | check-receipt | waive-finding | merge-gate | check-secrets | push-private | reindex | serve | daemon | sync-template";
+    fail(`Unknown command. Available: ${available}`);
+  }
 }

@@ -78,6 +78,16 @@ export function safeJsonParse(raw, fallback = null) {
   }
 }
 
+export function writeAtomicJson(file, data) {
+  const tmp = `${file}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+  try {
+    fs.renameSync(tmp, file);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
 export function isSafeTaskId(taskId) {
   return typeof taskId === "string" && /^[a-z0-9][a-z0-9-_]{1,100}$/.test(taskId);
 }
@@ -258,10 +268,10 @@ export function isNowChannelTask(t) {
   return true;
 }
 
-export function listArchivedIndex(root) {
+export function archivedTaskFiles(root) {
   const archiveRoot = path.join(root, "tasks", "archive");
-  const map = new Map();
-  if (!fs.existsSync(archiveRoot)) return map;
+  const entries = [];
+  if (!fs.existsSync(archiveRoot)) return entries;
   const walk = (dir) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name);
@@ -269,14 +279,27 @@ export function listArchivedIndex(root) {
       const statePath = path.join(full, "state.json");
       if (fs.existsSync(statePath)) {
         const s = safeJsonParse(fs.readFileSync(statePath, "utf8"));
-        if (s?.task_id) map.set(s.task_id, s);
+        if (s?.task_id) entries.push({ state: s, statePath });
       } else {
         walk(full);
       }
     }
   };
   walk(archiveRoot);
-  return map;
+  return entries;
+}
+
+export function listArchivedIndex(root) {
+  return new Map(archivedTaskFiles(root).map(({ state }) => [state.task_id, state]));
+}
+
+export function feedbackReady(state) {
+  return ["merged_pending_release", "completed", "archived"].includes(state.phase);
+}
+
+export function replyTarget(reply) {
+  return [reply.reply_to_name || reply.reply_to_open_id || "开发者待确认", reply.chat_name]
+    .filter(Boolean).join(" · ");
 }
 
 export function listActiveTaskStates(root) {
@@ -614,9 +637,21 @@ function escapeMdCell(text) {
     .trim() || "-";
 }
 
+// Feedback can include client markup. Keep it as text in generated Markdown tables.
+function feedbackCell(text) {
+  return String(text || "-")
+    .replace(/[&<>|\\`*_[\]~!]/g, (ch) => `&#${ch.charCodeAt(0)};`)
+    .replace(/[\r\n]+/g, " ");
+}
+
+function taskTitleCell(state) {
+  return state.feedback_reply ? feedbackCell(state.title) : escapeMdCell(state.title);
+}
+
 export function rebuildBoard(root) {
   const allStates = listActiveTaskStates(root);
-  const archivedMap = listArchivedIndex(root);
+  const archive = archivedTaskFiles(root);
+  const archivedMap = new Map(archive.map(({ state }) => [state.task_id, state]));
   const archivedCount = archivedMap.size;
   const activeById = new Map(allStates.map((s) => [s.task_id, s]));
 
@@ -655,6 +690,10 @@ export function rebuildBoard(root) {
     return out;
   };
 
+  const IN_PROGRESS_PHASES = new Set(["in_progress", "implementing", "fixing", "investigating"]);
+  const IN_REVIEW_PHASES = new Set(["in_review", "reviewing", "ready_to_merge", "merging"]);
+  const BLOCKED_PHASES = new Set(["blocked", "blocked_provider", "blocked_dispatch"]);
+
   const needsHuman = pick((s) => s.phase === "needs_human");
   const p0Bugs = pick(
     (s) =>
@@ -663,8 +702,8 @@ export function rebuildBoard(root) {
       s.phase !== "merged_pending_release" &&
       s.phase !== "completed"
   );
-  const inProgress = pick((s) => s.kind !== "release" && s.phase === "in_progress");
-  const inReview = pick((s) => s.kind !== "release" && s.phase === "in_review");
+  const inProgress = pick((s) => s.kind !== "release" && IN_PROGRESS_PHASES.has(s.phase));
+  const inReview = pick((s) => s.kind !== "release" && IN_REVIEW_PHASES.has(s.phase));
   const releases = pick((s) => s.kind === "release" && s.phase !== "merged_pending_release" && s.phase !== "completed");
   const bugsTriage = pick(
     (s) =>
@@ -672,7 +711,7 @@ export function rebuildBoard(root) {
       s.phase !== "merged_pending_release" &&
       s.phase !== "completed"
   );
-  const blocked = pick((s) => s.phase === "blocked");
+  const blocked = pick((s) => BLOCKED_PHASES.has(s.phase));
   const intake = pick((s) => s.phase === "intake");
   const merged = pick((s) => s.phase === "merged_pending_release" || s.phase === "completed");
   const other = pick(() => true);
@@ -702,7 +741,7 @@ export function rebuildBoard(root) {
         const pendingCol = `${agg.included_task_count} tasks / ${agg.included_pr_count} PRs${migNote}`;
         const upd = s.updated_at ? formatShanghaiTime(s.updated_at) : "-";
         boardLines.push(
-          `| [\`${s.task_id}\`](./active/${s.task_id}/state.json) | \`${s.project_slug}\` | \`${s.phase}\` | ${escapeMdCell(s.title)} | ${escapeMdCell(pendingCol)} | ${clDone}/${cl.length} | ${upd} |`
+          `| [\`${s.task_id}\`](./active/${s.task_id}/state.json) | \`${s.project_slug}\` | \`${s.phase}\` | ${taskTitleCell(s)} | ${escapeMdCell(pendingCol)} | ${clDone}/${cl.length} | ${upd} |`
         );
       }
       boardLines.push("");
@@ -717,7 +756,7 @@ export function rebuildBoard(root) {
       if (s.is_blocked_by_deps) tags.push("🔒");
       const upd = s.updated_at ? formatShanghaiTime(s.updated_at) : "-";
       boardLines.push(
-        `| [\`${s.task_id}\`](./active/${s.task_id}/state.json) | \`${s.project_slug}\` | \`${tags.join(" · ")}\` | ${escapeMdCell(s.title)} | ${formatPrLinksMd(s)} | ${escapeMdCell(s.next_step)} | ${upd} |`
+        `| [\`${s.task_id}\`](./active/${s.task_id}/state.json) | \`${s.project_slug}\` | \`${tags.join(" · ")}\` | ${taskTitleCell(s)} | ${formatPrLinksMd(s)} | ${escapeMdCell(s.next_step)} | ${upd} |`
       );
     }
     boardLines.push("");
@@ -776,7 +815,7 @@ export function rebuildBoard(root) {
         : "";
       const notes = `${s.next_step || "-"}${depSuffix}`;
       backlogLines.push(
-        `| [\`${s.task_id}\`](./active/${s.task_id}/state.json) | \`${s.project_slug}\` | ${s.priority || "-"} | \`${escapeMdCell(s.title)}\` | ${escapeMdCell(notes)} |`
+        `| [\`${s.task_id}\`](./active/${s.task_id}/state.json) | \`${s.project_slug}\` | ${s.priority || "-"} | \`${taskTitleCell(s)}\` | ${escapeMdCell(notes)} |`
       );
     }
     backlogLines.push("");
@@ -797,4 +836,118 @@ export function rebuildBoard(root) {
     backlog: backlogItems.length,
     archived: archivedCount,
   };
+}
+
+/**
+ * Fast O(active) read-only status summary.
+ * Intentionally skips tasks/archive/ and verbose backlog payloads so any agent
+ * (or human) can answer "current task progress" in <50ms with one call.
+ */
+export function buildStatusSummary(root, { includeAll = false } = {}) {
+  const allStates = listActiveTaskStates(root);
+  const IN_PROGRESS_PHASES = new Set(["in_progress", "implementing", "fixing", "investigating"]);
+  const IN_REVIEW_PHASES = new Set(["in_review", "reviewing", "ready_to_merge", "merging"]);
+  const BLOCKED_PHASES = new Set(["blocked", "blocked_provider", "blocked_dispatch"]);
+
+  let backlogCount = 0;
+  const groups = {
+    needs_human: [],
+    in_progress: [],
+    in_review: [],
+    blocked: [],
+    intake: [],
+    pending_release: [],
+    other: [],
+  };
+
+  const toCompact = (s) => {
+    const prs = getPrUrls(s).map((u) => {
+      const m = String(u).match(/\/pull\/(\d+)$/);
+      return m ? `#${m[1]}` : u;
+    });
+    const nextStep = String(s.next_step || "-").replace(/\s+/g, " ").trim();
+    return {
+      task_id: s.task_id,
+      project: s.project_slug,
+      phase: s.phase,
+      priority: s.priority || "-",
+      prs,
+      title: s.title,
+      next_step: nextStep.length > 160 ? `${nextStep.slice(0, 157)}...` : nextStep,
+      updated: s.updated_at ? formatShanghaiTime(s.updated_at) : "-",
+    };
+  };
+
+  for (const s of allStates) {
+    if (s.phase === "backlog") {
+      backlogCount += 1;
+      continue;
+    }
+    const item = toCompact(s);
+    if (s.phase === "needs_human") groups.needs_human.push(item);
+    else if (IN_PROGRESS_PHASES.has(s.phase)) groups.in_progress.push(item);
+    else if (IN_REVIEW_PHASES.has(s.phase)) groups.in_review.push(item);
+    else if (BLOCKED_PHASES.has(s.phase)) groups.blocked.push(item);
+    else if (s.phase === "intake") groups.intake.push(item);
+    else if (s.phase === "merged_pending_release" || s.phase === "completed") groups.pending_release.push(item);
+    else groups.other.push(item);
+  }
+
+  const liveCount =
+    groups.needs_human.length +
+    groups.in_progress.length +
+    groups.in_review.length +
+    groups.blocked.length +
+    groups.intake.length +
+    groups.other.length;
+
+  return {
+    generated_at: formatShanghaiTime(new Date(), { withOffset: true }),
+    live_count: liveCount,
+    pending_release_count: groups.pending_release.length,
+    backlog_count: backlogCount,
+    include_all: includeAll,
+    groups,
+  };
+}
+
+export function formatStatusText(summary, { includeAll = false } = {}) {
+  const lines = [
+    `# zstack Live Status (${summary.generated_at})`,
+    `Live: ${summary.live_count} · Pending Release: ${summary.pending_release_count} · Backlog: ${summary.backlog_count}`,
+    "",
+  ];
+  const renderSection = (label, items) => {
+    if (!items.length) return;
+    lines.push(`## ${label} (${items.length})`);
+    for (const item of items) {
+      const prTag = item.prs.length ? ` [${item.prs.join(", ")}]` : "";
+      lines.push(
+        `- **${item.task_id}** (\`${item.project}\` · ${item.phase} · ${item.priority})${prTag} — ${item.title}`
+      );
+      lines.push(`  ↳ ${item.next_step} (${item.updated})`);
+    }
+    lines.push("");
+  };
+
+  renderSection("待拍板 (Needs Human)", summary.groups.needs_human);
+  renderSection("开发中 (In Progress)", summary.groups.in_progress);
+  renderSection("复审中 (In Review)", summary.groups.in_review);
+  renderSection("阻塞 (Blocked)", summary.groups.blocked);
+  renderSection("待开工 (Intake)", summary.groups.intake);
+  renderSection("其他 (Other)", summary.groups.other);
+
+  if (summary.groups.pending_release.length) {
+    if (includeAll) {
+      renderSection("已合入待发布 (Pending Release)", summary.groups.pending_release);
+    } else {
+      const brief = summary.groups.pending_release
+        .map((i) => `${i.prs[0] || i.task_id}(${i.task_id})`)
+        .join(", ");
+      lines.push(`## 已合入待发布 (${summary.groups.pending_release.length}) — pass \`--all\` for details`);
+      lines.push(`- ${brief}`);
+      lines.push("");
+    }
+  }
+  return lines.join("\n").trimEnd() + "\n";
 }

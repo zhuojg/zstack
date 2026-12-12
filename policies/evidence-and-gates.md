@@ -14,6 +14,7 @@ Default delivery mode is **`auto_merge_on_gate_pass`**: once a PR passes determi
 6. **Live Fact Freshness (No Stale Truth)**: Never treat historical verified release versions, old handoff documents, or local workspace directory names as current production truth. Any claim about live production state requires fresh read-only verification.
 7. **Missing Callback / Report != Success or Healthy**: Absence of a callback, scheduled check report, or alert is **never** proof of task completion or healthy production state. Always verify live state explicitly (`t3_thread_read`, remote PR timeline, or read-only runtime checks).
 8. **Timeline Re-Fetch on User Update Signal**: When the user reports that a PR has been updated, even if a cached/recent `head_sha` looks unchanged, re-fetch the full commits, reviews, and comments timeline before replying — never dismiss the user's observation based on a stale snapshot.
+9. **PR Verification Scope**: Run checks for the changed behavior and its affected consumers, including shared-package changes. Use relevant docs checks for docs-only changes. If `main` advances, inspect the integration diff and rerun checks whose inputs changed. Keep the exact PR head approval and record known failures. A full repository run is reserved for an explicit user request or an applicable release gate.
 
 ## Auto-Merge Gate (`./scripts/zstack merge-gate <task-id>`)
 

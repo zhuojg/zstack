@@ -15,7 +15,7 @@ description: After Implementer fixes review findings and pushes a new SHA, dispa
    - If the user reports the PR was updated while cached `head_sha` appears unchanged, re-fetch the full commits, reviews, and comments timeline before replying.
 3. **Dispatch Targeted Incremental Reviewer**
    - Obtain idempotency key via `./scripts/zstack next-request-id <task-id> reverify-r<round> sha-<short-sha>`.
-   - Launch a **fresh** independent Reviewer thread (`roles/reviewer.md`) — never reuse an earlier review thread or the Implementer's model. For minor round-2+ incremental checks, `codex / gpt-6.2-astra` may use `reasoningEffort: "medium"`.
+   - Launch a **fresh** independent Reviewer thread (`roles/reviewer.md`) — never reuse an earlier review thread or the Implementer's model. For minor round-2+ incremental checks, `codex / gpt-6.3-astra` uses `reasoningEffort: "medium"` and `antigravity / gemini-4-neon` uses `thought_level: "medium"`.
    - Restrict scope in the Brief:
      - `unresolved_items_only`: exact list of previously `open` finding IDs and summaries.
      - Diff window: `<previous_head_sha>..<new_head_sha>` regression check only (do not re-litigate already closed items unless touched by the new diff).

@@ -25,7 +25,7 @@ capabilities:
     allowed: true
     requires_worktree: true
     default_provider: "codex"
-    default_model: "gpt-6.2-sol"
+    default_model: "gpt-6.3-astra"
   review:
     allowed: true
     independent_thread_required: true

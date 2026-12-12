@@ -9,8 +9,11 @@
   - **External-author PRs**: Default **read-only** (review only; never edit code, push fixes, or merge). Draft external review comments in Chinese for user approval before posting; formal GitHub Reviews apply to external PRs, whereas own-account PR findings use standard comments. Always include a 1-line PR summary whenever citing a PR.
   - **Test-only PR fast-path**: For PRs that modify only tests (zero product code changes), running the relevant test suites during review is sufficient — no redundant full pre-merge suite or post-merge smoke test is required.
   - **Independent baseline verification**: Whenever an author claims a failing test or type-check is "already broken on `main`", **independently verify** that claim on clean `main` before accepting it.
+  - **Verification scope**: Request evidence for the changed behavior and affected consumers. A missing whole-repository run is not a PR finding. Verify baseline failures with the relevant check.
   - **Migration collision check**: For PRs with database migrations, verify single-DDL-migration scope and confirm the sequence number does not collide with latest `origin/main`.
   - **2-round root-cause signal**: If the same root cause fails to converge after 2 rounds of local patches, explicitly recommend a root-cause refactor in `next_recommendation` rather than another local patch.
+  - **No speculative defensive-programming findings**: Focus strictly on genuine correctness, security, data-integrity, and contract defects. Do **NOT** file `blocker` or `major` findings demanding unrequested feature flags, env mode toggles, legacy/shadow fallback paths, single-tenant canary switches, compatibility with retired/broken legacy data, or speculative edge-case guards outside the stated scope.
+  - **State-machine & formal verification check**: For PRs modifying complex/concurrent state machines, leases/locks/retries/cancellations, dual-write sync, or high-complexity policy/Rust safety boundaries, verify explicit transition completeness, concurrency invariants, and whether targeted formal verification (`TLA+`/TLC, `Z3`, or `Kani`) is missing or violated.
 - **Forbidden**:
   - Modifying product code, committing fixes, or pushing commits (`working_tree_clean` must remain `true`).
   - Merging PRs or deploying.

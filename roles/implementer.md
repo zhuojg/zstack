@@ -4,10 +4,14 @@
 - **Autonomy**: Full local execution autonomy (`full-access` / `auto`) inside the assigned worktree.
 - **Mission**: Read the product repo's own `AGENTS.md` and referenced docs, implement the agreed scope, write/update behavioral tests, run required local validation, push feature branch to the trusted `primary_pr` remote, open/update Draft or Ready PR, and fix verified findings returned from independent review.
 - **Git, PR & Migration Discipline**:
-  - Use **English semantic commit messages and PR/squash titles** (`feat:`, `fix:`, `refactor:`, `test:`, `chore:`); write **PR descriptions and PR comments in Chinese**.
+  - Run checks for the changed behavior and affected consumers under `policies/evidence-and-gates.md`. Use relevant docs checks for docs-only changes and focused tests for code changes, including shared packages.
+  - **ALWAYS use local `gh` CLI** (`gh pr create`, `gh pr edit`, `gh pr comment`) for all GitHub PR write operations — **NEVER** use T3 Code's `pull_request_*` write MCP tools (which authenticate as the user's secondary GitHub account).
+  - Use an **English Conventional Commit subject** for the PR title, the same subject intended for the squash commit (for example `feat(oauth): allow app-level consent skipping`). Update the PR title if the final change makes the existing subject inaccurate. Write PR descriptions and PR comments in Chinese.
   - Update feature branches exclusively via **rebase onto latest `main`** followed by `git push --force-with-lease` — **never** reverse-merge `main` into a feature branch.
   - **1 PR = 1 DDL migration** (schema-only; place any data migration in a standalone script, never mixed into DDL migration SQL). Before requesting review/merge, verify the migration sequence number against latest `origin/main` to prevent numbering collisions with concurrent PRs.
   - If fixing the same root cause fails to converge after **2 rounds** of local patches, stop stacking patches and pivot to a clean root-cause refactor.
+  - **Simplicity & anti-defensive discipline**: Implement the clean direct path only. Do **NOT** add unrequested feature flags, env mode switches (`legacy|shadow|unified`), single-tenant canary parameters, shadow dual-read comparators, or compatibility branches for retired/broken legacy behavior. Keep one-off migration/ops scripts minimal and direct rather than building multi-layer signed-packet or redundant-snapshot harnesses.
+  - **State-machine & formal verification discipline**: For tasks involving complex/concurrent state machines, leases/locks/retries/cancellations/restarts, dual-write sync protocols, high-complexity authz/policy rules, or Rust safety boundaries, first tighten deterministic layers (illegal states unrepresentable, explicit transition table, lint/property tests) and add targeted formal verification where warranted (`TLA+`/TLC for concurrent state machines & protocols; `Z3`/`Kani` for policy decision tables & Rust invariants) rather than relying solely on example unit tests.
 - **Forbidden**:
   - Merging PRs or pushing directly to default branch (`main`).
   - Pushing to restricted mirror remotes (e.g. `gitlab`).

@@ -1628,9 +1628,17 @@
 
       const snap = state.snapshot;
       if (snap) {
-        popWh.innerHTML = snap.webhook?.configured
-          ? '<span class="dot live"></span><span>Auto-wake Ready</span>'
-          : '<span class="dot warn"></span><span>Local Queue</span>';
+        const retryingCount = snap.webhook?.retrying_count ?? 0;
+        const failedCount = snap.webhook?.failed_count ?? 0;
+        if (!snap.webhook?.configured) {
+          popWh.innerHTML = '<span class="dot warn"></span><span>Local Queue</span>';
+        } else if (retryingCount > 0) {
+          popWh.innerHTML = `<span class="dot warn"></span><span>Retrying (${retryingCount})</span>`;
+        } else if (failedCount > 0) {
+          popWh.innerHTML = `<span class="dot warn"></span><span>${failedCount} Failed</span>`;
+        } else {
+          popWh.innerHTML = '<span class="dot live"></span><span>Auto-wake Ready</span>';
+        }
         popStale.innerHTML = staleCount > 0
           ? `<span class="dot warn"></span><span>${staleCount} stale</span>`
           : '<span class="dot live"></span><span>0 stale</span>';
@@ -1697,8 +1705,14 @@
         const age = minutes === null ? "—" : minutes === 0 ? "刚刚" : `${minutes}m前`;
         githubEl("label").textContent = `GH · ${!data.enabled ? "已暂停" : age}`;
         githubEl("dot").classList.toggle("live", data.state === "active");
+        githubEl("dot").classList.toggle("warn", data.state === "degraded");
         githubEl("repos").textContent = data.repos.join(" · ") || "未配置仓库";
-        githubEl("info").textContent = data.lastError || `${data.intervalSeconds}s · ${data.stats.notModified} 次 304 · ${data.launchd.managed ? "launchd 托管" : "前台服务"}`;
+        const nextIso = data.retryAt || data.nextSyncAt;
+        const nextSec = nextIso ? Math.max(1, Math.ceil((Date.parse(nextIso) - Date.now()) / 1000)) : null;
+        const nextHint = nextSec ? ` · ${nextSec >= 60 ? `${Math.ceil(nextSec / 60)}m` : `${nextSec}s`}后自动重试` : "";
+        githubEl("info").textContent = data.lastError
+          ? `${data.lastError}${nextHint}`
+          : `${data.intervalSeconds}s · ${data.stats.notModified} 次 304 · ${data.launchd.managed ? "launchd 托管" : "前台服务"}`;
         const labels = {
           github_pr_review_requested: "请求复审",
           github_pr_synchronized: "更新提交",
@@ -1770,8 +1784,10 @@
       }
       if (a.delivery === "t3-webhook") {
         showToast("已唤醒 Orchestrator", `${a.id} · ${a.copy_command}`, "ok");
+      } else if (a.delivery === "webhook-retrying") {
+        showToast("Webhook 首跳受阻，后台自动重试中", `${a.delivery_error || "网络抖动"} · 已排入 Outbox 自动补发`, "warn", res.copy_command);
       } else if (a.delivery === "webhook-failed") {
-        showToast("Webhook 投递失败，已写入本地队列", a.delivery_error || "可复制指令手动粘贴", "warn", res.copy_command);
+        showToast("Webhook 投递失败，已写入本地队列", a.delivery_error || "可在触发日志点击重试或复制指令", "warn", res.copy_command);
       } else {
         showToast("已写入本地队列", "可复制指令到 Orchestrator 线程", "warn", res.copy_command);
       }
@@ -1879,6 +1895,10 @@
         return ["in_progress", "in_review", "blocked"].includes(t.phase);
       }
       return true;
+    }
+
+    function isTriageBug(t) {
+      return t.kind === "bug" && !["merged_pending_release", "completed", "archived"].includes(t.phase);
     }
 
     function phaseDotHtml(t) {
@@ -2137,11 +2157,18 @@
         return header + `
           <div class="task-list">
             ${inbox.map((a) => {
+              const handled = a.status === "dispatched" || a.status === "completed";
               const tag = a.delivery === "t3-webhook"
                 ? `<span class="micro pass">webhook</span>`
-                : a.delivery === "webhook-failed"
-                  ? `<span class="micro p0">failed</span>`
-                  : `<span class="micro stale">local</span>`;
+                : a.delivery === "webhook-retrying" && !handled
+                  ? `<span class="micro stale">retrying #${esc(a.delivery_attempts || 1)}</span>`
+                  : a.delivery === "webhook-failed" && !handled
+                    ? `<span class="micro p0">failed</span>`
+                    : handled
+                      ? `<span class="micro pass">${a.delivery === "quiet-sync" ? "静默同步" : esc(a.status)}</span>`
+                      : `<span class="micro stale">local</span>`;
+              const canRetry = !handled && (
+                a.delivery === "webhook-failed" || a.delivery === "webhook-retrying");
               return `
                 <div class="task-row" style="cursor:default">
                   <div class="task-row-top">
@@ -2157,9 +2184,11 @@
                       <span>${esc(a.kind)}</span>
                       <span class="tele-sep">·</span>
                       <span>${esc(fmtTime(a.ts, true))}</span>
+                      ${a.delivery_attempts ? `<span class="tele-sep">·</span><span>尝试 ${esc(a.delivery_attempts)} 次</span>` : ""}
                       ${a.delivery_error ? `<span class="tele-sep">·</span><span style="color:var(--sig-red)">${esc(a.delivery_error)}</span>` : ""}
                     </div>
                     <div class="task-row-quick" style="opacity:0.85">
+                      ${canRetry ? `<button class="quick-btn" data-retry-action="${esc(a.id)}">重试</button>` : ""}
                       <button class="quick-btn" data-copy-cmd="${esc(a.copy_command || "")}">复制</button>
                     </div>
                   </div>
@@ -2505,7 +2534,7 @@
       const bugsDot = (c.p0_bugs ?? 0) > 0 ? "danger" : "";
       const tabMeta = {
         now: { label: "Now", count: c.now ?? 0, dot: nowDot },
-        bugs: { label: "Bugs", count: c.bugs ?? 0, dot: bugsDot },
+        bugs: { label: "Bugs", count: (snap.active_tasks || []).filter(isTriageBug).length, dot: bugsDot },
         backlog: { label: "Backlog", count: c.backlog ?? 0, dot: "" },
         releases: { label: "Releases", count: c.releases ?? 0, dot: "" },
         archive: { label: "Archive", count: c.archive ?? 0, dot: "" },
@@ -2552,7 +2581,7 @@
       } else if (state.view === "bugs") {
         const sevRank = { P0: 0, P1: 1, P2: 2, P3: 3 };
         const bugs = filtered
-          .filter((t) => t.kind === "bug")
+          .filter(isTriageBug)
           .sort((a, b) => (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9));
         const myBugs = bugs.filter((b) => b.owner !== "team");
         const teamBugs = bugs.filter((b) => b.owner === "team");
@@ -2778,6 +2807,18 @@
 
       const copyBtn = e.target.closest("[data-copy-cmd]");
       if (copyBtn) { copyToClipboard(copyBtn.dataset.copyCmd); return; }
+
+      const retryActionBtn = e.target.closest("[data-retry-action]");
+      if (retryActionBtn) {
+        e.stopPropagation();
+        const actionId = retryActionBtn.dataset.retryAction;
+        retryActionBtn.disabled = true;
+        apiRequest("POST", `/api/actions/${encodeURIComponent(actionId)}/retry`, {})
+          .then((res) => reportWebhookResult(res, "已重发"))
+          .catch((err) => showToast("重试失败", err.message, "err"))
+          .finally(() => { retryActionBtn.disabled = false; });
+        return;
+      }
 
       // Jump to dependency or release included task
       const jumpBtn = e.target.closest("[data-jump-task]");

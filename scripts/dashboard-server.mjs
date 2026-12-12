@@ -168,7 +168,7 @@ function appendInbox(root, record) {
   const cacheDir = path.join(root, ".zstack-cache");
   fs.mkdirSync(cacheDir, { recursive: true });
   const inboxPath = path.join(cacheDir, "inbox.jsonl");
-  fs.appendFileSync(inboxPath, JSON.stringify(record) + "\n", "utf8");
+  fs.appendFileSync(inboxPath, JSON.stringify(record) + "\n", { mode: 0o600 });
 }
 
 function loadActiveTasks(root, projects, archivedById, inbox) {
@@ -381,7 +381,50 @@ function buildCopyCommand(action) {
   return `[看板动作 ${action.id}] 新建任务${action.task_id ? `（task_id=${action.task_id}）` : ""}（${action.project_slug || "-"} / ${action.priority || "P1"} / ${action.mode || "implement"}）：${action.title || ""}${action.note ? ` — ${action.note}` : ""}`;
 }
 
-async function dispatchWebhook(root, action) {
+const DEFAULT_WEBHOOK_TIMEOUT_MS = 15000;
+const DEFAULT_WEBHOOK_RETRY_DELAYS_MS = [2000, 5000, 15000, 30000, 60000];
+const OUTBOX_RESUME_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+function parseWebhookTimeoutMs() {
+  const raw = Number(process.env.ZSTACK_WEBHOOK_TIMEOUT_MS);
+  return Number.isFinite(raw) && raw >= 100 ? Math.floor(raw) : DEFAULT_WEBHOOK_TIMEOUT_MS;
+}
+
+function parseWebhookRetryDelaysMs() {
+  const raw = process.env.ZSTACK_WEBHOOK_RETRY_DELAYS_MS;
+  if (!raw) return DEFAULT_WEBHOOK_RETRY_DELAYS_MS;
+  const parsed = raw
+    .split(",")
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isFinite(n) && n >= 0);
+  return parsed.length > 0 ? parsed : DEFAULT_WEBHOOK_RETRY_DELAYS_MS;
+}
+
+function formatWebhookError(err, timeoutMs) {
+  if (!err) return "unknown webhook error";
+  if (err.name === "AbortError") {
+    return `Timeout after ${timeoutMs}ms (AbortError)`;
+  }
+  const msg = String(err.message || err).replace(/https?:\/\/\S+/gi, "[url]").slice(0, 160);
+  const code = err?.cause?.code || err?.code || null;
+  if (code && !msg.includes(String(code))) {
+    return `${msg} (${code})`;
+  }
+  return msg;
+}
+
+function isRetryableWebhookResult(result) {
+  if (!result || result.delivered || result.mode !== "t3-webhook") return false;
+  if (result.status === null) return true;
+  return result.status === 408 || result.status === 429 || result.status >= 500;
+}
+
+function isActionAlreadyHandled(record) {
+  if (!record) return false;
+  return record.delivery === "t3-webhook" || record.status === "dispatched" || record.status === "completed";
+}
+
+async function dispatchWebhook(root, action, timeoutMs = parseWebhookTimeoutMs()) {
   const cfg = loadWebhookConfig(root);
   if (!cfg) {
     return { delivered: false, mode: "local-inbox", status: null, error: null };
@@ -395,7 +438,7 @@ async function dispatchWebhook(root, action) {
   });
   const sig = crypto.createHmac("sha256", cfg.secret).update(payload).digest("hex");
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(cfg.webhook_url, {
       method: "POST",
@@ -412,37 +455,181 @@ async function dispatchWebhook(root, action) {
     }
     return { delivered: true, mode: "t3-webhook", status: res.status, error: null };
   } catch (err) {
-    return { delivered: false, mode: "t3-webhook", status: null, error: err?.message || String(err) };
+    return { delivered: false, mode: "t3-webhook", status: null, error: formatWebhookError(err, timeoutMs) };
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function emitInboxAction(root, fields) {
+function enqueueAction(root, fields, quiet = false) {
   const eventKey = fields.event_key;
-  const previous = eventKey && loadInbox(root, Infinity).find(item => item.event_key === eventKey);
-  if (previous) return { action: previous, copy_command: previous.copy_command };
+  const previous = eventKey && loadInbox(root, Infinity).find((item) => item.event_key === eventKey);
+  if (previous) return { action: previous, created: false };
   const actionId = `act-${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`;
   const action = {
     id: actionId,
     ts: nowIso(),
     ...fields,
-    delivery: "queued",
+    delivery: quiet ? "quiet-sync" : "queued",
+    ...(quiet ? { status: "completed" } : {}),
     delivery_error: null,
+    delivery_attempts: 0,
+    next_retry_at: null,
   };
-  const copyCommand = buildCopyCommand(action);
-  action.copy_command = copyCommand;
+  action.copy_command = buildCopyCommand(action);
   appendInbox(root, action);
+  return { action, created: true };
+}
 
-  const result = await dispatchWebhook(root, action);
-  const updated = {
-    ...action,
-    delivery: result.delivered ? "t3-webhook" : result.mode === "t3-webhook" ? "webhook-failed" : "local-inbox",
-    delivery_status: result.status,
-    delivery_error: result.error,
+
+function createWebhookOutbox(root, onUpdate = () => {}) {
+  const timers = new Map();
+  const inFlight = new Set();
+  let stopped = false;
+
+  function clearTimer(actionId) {
+    const t = timers.get(actionId);
+    if (t) {
+      clearTimeout(t);
+      timers.delete(actionId);
+    }
+  }
+
+  function findLatest(actionId) {
+    return loadInbox(root, Infinity).find((item) => item.id === actionId) || null;
+  }
+
+  function scheduleRetry(action, nextAttempt, delayMs) {
+    if (stopped) return;
+    clearTimer(action.id);
+    const timer = setTimeout(() => {
+      timers.delete(action.id);
+      if (stopped) return;
+      deliver(action, nextAttempt).catch(() => {});
+    }, delayMs);
+    timer.unref?.();
+    timers.set(action.id, timer);
+  }
+
+  async function deliver(action, attempt) {
+    if (inFlight.has(action.id)) {
+      return findLatest(action.id) || action;
+    }
+    const latestBefore = findLatest(action.id);
+    if (isActionAlreadyHandled(latestBefore)) {
+      clearTimer(action.id);
+      return latestBefore;
+    }
+
+    inFlight.add(action.id);
+    try {
+      const retryDelays = parseWebhookRetryDelaysMs();
+      const timeoutMs = parseWebhookTimeoutMs();
+      const result = await dispatchWebhook(root, action, timeoutMs);
+
+      const latestAfter = findLatest(action.id);
+      if (latestAfter && (latestAfter.status === "dispatched" || latestAfter.status === "completed") && !result.delivered) {
+        clearTimer(action.id);
+        return latestAfter;
+      }
+
+      let delivery = "local-inbox";
+      let nextRetryAt = null;
+      if (result.delivered) {
+        delivery = "t3-webhook";
+        clearTimer(action.id);
+      } else if (result.mode === "t3-webhook") {
+        const retryIndex = attempt - 1;
+        if (!stopped && isRetryableWebhookResult(result) && retryIndex < retryDelays.length) {
+          const delayMs = retryDelays[retryIndex];
+          delivery = "webhook-retrying";
+          nextRetryAt = new Date(Date.now() + delayMs).toISOString();
+          scheduleRetry(action, attempt + 1, delayMs);
+        } else {
+          delivery = "webhook-failed";
+          clearTimer(action.id);
+        }
+      }
+
+      let deliveryAttempts = attempt;
+
+      const updated = {
+        ...action,
+        delivery,
+        delivery_status: result.status,
+        delivery_error: result.error,
+        delivery_attempts: deliveryAttempts,
+        next_retry_at: nextRetryAt,
+        ...(result.delivered ? { delivered_at: nowIso() } : {}),
+      };
+      appendInbox(root, updated);
+      onUpdate();
+      return updated;
+    } finally {
+      inFlight.delete(action.id);
+    }
+  }
+
+  async function emit(fields, { quiet = false } = {}) {
+    const { action, created } = enqueueAction(root, fields, quiet);
+    const copyCommand = action.copy_command;
+    if (!created) return { action, copy_command: copyCommand };
+    if (quiet) {
+      onUpdate();
+      return { action, copy_command: copyCommand };
+    }
+    const updated = await deliver(action, 1);
+    return { action: updated, copy_command: copyCommand };
+  }
+
+  async function retry(actionId) {
+    const latest = findLatest(actionId);
+    if (!latest) {
+      const err = new Error(`Action "${actionId}" not found`);
+      err.statusCode = 404;
+      throw err;
+    }
+    if (latest.status === "dispatched" || latest.status === "completed") {
+      const err = new Error(`Action "${actionId}" is already ${latest.status}`);
+      err.statusCode = 409;
+      throw err;
+    }
+    clearTimer(actionId);
+    const { delivery, delivery_status, delivery_error, delivery_attempts, next_retry_at, delivered_at, ...base } = latest;
+    const action = {
+      ...base,
+      copy_command: latest.copy_command || buildCopyCommand(base),
+    };
+    const updated = await deliver(action, 1);
+    return { action: updated, copy_command: action.copy_command };
+  }
+
+
+  function resume() {
+    if (stopped || !loadWebhookConfig(root)) return;
+    const retryDelays = parseWebhookRetryDelaysMs();
+    const now = Date.now();
+    for (const item of loadInbox(root, Infinity)) {
+      if (item.delivery !== "webhook-retrying") continue;
+      if (isActionAlreadyHandled(item)) continue;
+      const createdMs = Date.parse(item.ts || "");
+      if (Number.isFinite(createdMs) && now - createdMs > OUTBOX_RESUME_MAX_AGE_MS) continue;
+      const attempts = Number(item.delivery_attempts) || 1;
+      if (attempts > retryDelays.length) continue;
+      const targetMs = Date.parse(item.next_retry_at || "");
+      const delayMs = Number.isFinite(targetMs) ? Math.max(200, targetMs - now) : retryDelays[attempts - 1];
+      scheduleRetry(item, attempts + 1, delayMs);
+    }
+  }
+
+  function stop() {
+    stopped = true;
+    for (const timer of timers.values()) clearTimeout(timer);
+    timers.clear();
+  }
+
+  return { emit, retry, resume, stop,
   };
-  appendInbox(root, updated);
-  return { action: updated, copy_command: copyCommand };
 }
 
 function readProjectMergePolicy(root, slug) {
@@ -637,6 +824,15 @@ function createTaskOnDisk(root, payload) {
   return state;
 }
 
+// The dashboard and CLI share the same completion reminder and delivery lock.
+async function changeFeedbackTask(root, taskId, change) {
+  return change();
+}
+
+async function archiveBoardTask(root, taskId, reason) {
+  return changeFeedbackTask(root, taskId, () => archiveTaskDirectory(root, taskId, reason));
+}
+
 function patchTaskOnDisk(root, taskId, body) {
   const dir = path.join(root, "tasks", "active", taskId);
   const statePath = path.join(dir, "state.json");
@@ -806,12 +1002,12 @@ function buildSnapshot(root) {
   const webhookCfg = loadWebhookConfig(root);
 
   const nowTasks = activeTasks.filter(isNowChannelTask);
-  const bugTasks = activeTasks.filter((t) => t.kind === "bug");
+  const bugTasks = activeTasks.filter(
+    (t) => t.kind === "bug" && !["merged_pending_release", "completed", "archived"].includes(t.phase)
+  );
   const backlogTasks = activeTasks.filter((t) => t.phase === "backlog");
   const releaseTasks = activeTasks.filter((t) => t.kind === "release");
-  const p0Bugs = bugTasks.filter(
-    (t) => (t.severity === "P0" || t.priority === "P0") && t.phase !== "merged_pending_release" && t.phase !== "completed"
-  );
+  const p0Bugs = bugTasks.filter((t) => t.severity === "P0" || t.priority === "P0");
   const staleTasks = activeTasks.filter((t) => t.is_stale);
 
   const counts = {
@@ -836,12 +1032,18 @@ function buildSnapshot(root) {
     backlog_total: backlogTasks.length,
   };
 
+  const unhandledInbox = inbox.filter((a) => a.status !== "dispatched" && a.status !== "completed");
+  const webhookRetryingCount = unhandledInbox.filter((a) => a.delivery === "webhook-retrying").length;
+  const webhookFailedCount = unhandledInbox.filter((a) => a.delivery === "webhook-failed").length;
+
   return {
     generated_at: nowIso(),
     webhook: {
       configured: Boolean(webhookCfg),
       mode: webhookCfg ? "t3-webhook" : "local-inbox",
       scheduled_task_id: webhookCfg?.scheduled_task_id || null,
+      retrying_count: webhookRetryingCount,
+      failed_count: webhookFailedCount,
     },
     counts,
     projects: Object.values(projects),
@@ -895,11 +1097,6 @@ export function startDashboardServer({ root = DEFAULT_ROOT, host = "127.0.0.1", 
 
   const uiPath = path.join(root, "scripts", "dashboard-ui.html");
   const clients = new Set();
-  const github = createGitHubPoller({
-    root,
-    loadProjects: () => loadProjects(root),
-    emit: fields => emitInboxAction(root, fields),
-  });
 
   const broadcastSnapshot = () => {
     if (clients.size === 0) return;
@@ -927,12 +1124,21 @@ export function startDashboardServer({ root = DEFAULT_ROOT, host = "127.0.0.1", 
     }, 150);
   };
 
+  const outbox = createWebhookOutbox(root, scheduleBroadcast);
+  const github = createGitHubPoller({
+    root,
+    loadProjects: () => loadProjects(root),
+    emit: (fields, options) => outbox.emit(fields, options),
+  });
+
   const watchers = [];
   for (const rel of ["tasks", ".zstack-cache"]) {
     const watchTarget = path.join(root, rel);
     fs.mkdirSync(watchTarget, { recursive: true });
     try {
-      const w = fs.watch(watchTarget, { recursive: true }, () => scheduleBroadcast());
+      const w = fs.watch(watchTarget, { recursive: true }, (_type, name) => {
+        scheduleBroadcast();
+      });
       watchers.push(w);
     } catch {
       // Fallback: client still gets manual refresh & post-action push
@@ -1014,7 +1220,7 @@ export function startDashboardServer({ root = DEFAULT_ROOT, host = "127.0.0.1", 
         const dispatchMode = body.dispatch_mode || "none";
         if (dispatchMode !== "none") {
           const actionKind = created.kind === "bug" ? "triage_bug" : "new_task";
-          dispatched = await emitInboxAction(root, {
+          dispatched = await outbox.emit({
             kind: actionKind,
             task_id: created.task_id,
             project_slug: created.project_slug,
@@ -1066,13 +1272,13 @@ export function startDashboardServer({ root = DEFAULT_ROOT, host = "127.0.0.1", 
           return;
         }
         const body = await readJsonBody(req);
-        const updated = patchTaskOnDisk(root, taskId, body);
+        const updated = await changeFeedbackTask(root, taskId, () => patchTaskOnDisk(root, taskId, body));
         rebuildBoard(root);
 
         let dispatched = null;
         if (body.dispatch && typeof body.dispatch === "object") {
           const d = body.dispatch;
-          dispatched = await emitInboxAction(root, {
+          dispatched = await outbox.emit({
             kind: d.kind || (updated.kind === "bug" ? "triage_bug" : "start_backlog"),
             task_id: updated.task_id,
             project_slug: updated.project_slug,
@@ -1133,7 +1339,7 @@ export function startDashboardServer({ root = DEFAULT_ROOT, host = "127.0.0.1", 
 
         let dispatched = null;
         if (steer) {
-          dispatched = await emitInboxAction(root, {
+          dispatched = await outbox.emit({
             kind: "thread_steer",
             task_id: taskId,
             project_slug: state.project_slug,
@@ -1224,10 +1430,10 @@ export function startDashboardServer({ root = DEFAULT_ROOT, host = "127.0.0.1", 
         const archivedTasks = [];
         for (const tid of targetIds) {
           if (fs.existsSync(path.join(root, "tasks", "active", tid, "state.json"))) {
-            archivedTasks.push(archiveTaskDirectory(root, tid, archiveReason));
+            archivedTasks.push(await archiveBoardTask(root, tid, archiveReason));
           }
         }
-        const releaseArchived = archiveTaskDirectory(
+        const releaseArchived = await archiveBoardTask(
           root,
           releaseId,
           `release_completed${releaseTag ? `:${releaseTag}` : ""}`
@@ -1254,10 +1460,29 @@ export function startDashboardServer({ root = DEFAULT_ROOT, host = "127.0.0.1", 
         }
         const body = await readJsonBody(req);
         const reason = String(body.reason || "archived_via_dashboard").trim().slice(0, 120);
-        const result = archiveTaskDirectory(root, taskId, reason);
+        const result = await archiveBoardTask(root, taskId, reason);
         rebuildBoard(root);
         broadcastSnapshot();
         sendJson(res, 200, { ok: true, ...result });
+        return;
+      }
+
+      const actionRetryMatch = pathname.match(/^\/api\/actions\/([^/]+)\/retry$/);
+      if (req.method === "POST" && actionRetryMatch) {
+        const expectedOrigin = `http://${req.headers.host}`;
+        if ((req.headers.origin && req.headers.origin !== expectedOrigin) ||
+            req.headers["sec-fetch-site"] === "cross-site") {
+          sendJson(res, 403, { ok: false, error: "Action retry requires a same-origin request" });
+          return;
+        }
+        const actionId = decodeURIComponent(actionRetryMatch[1]);
+        if (!/^act-[a-z0-9-]+$/i.test(actionId)) {
+          sendJson(res, 400, { ok: false, error: "Invalid action_id" });
+          return;
+        }
+        const dispatched = await outbox.retry(actionId);
+        broadcastSnapshot();
+        sendJson(res, 200, { ok: true, action: dispatched.action, copy_command: dispatched.copy_command });
         return;
       }
 
@@ -1272,7 +1497,7 @@ export function startDashboardServer({ root = DEFAULT_ROOT, host = "127.0.0.1", 
           sendJson(res, 400, { ok: false, error: "Invalid task_id" });
           return;
         }
-        const dispatched = await emitInboxAction(root, {
+        const dispatched = await outbox.emit({
           kind: body.kind,
           task_id: body.task_id || null,
           project_slug: body.project_slug || Object.keys(loadProjects(root))[0] || "example",
@@ -1298,6 +1523,7 @@ export function startDashboardServer({ root = DEFAULT_ROOT, host = "127.0.0.1", 
   });
 
   server.listen(port, host, () => {
+    outbox.resume();
     github.start();
     console.log(
       JSON.stringify({
@@ -1310,6 +1536,7 @@ export function startDashboardServer({ root = DEFAULT_ROOT, host = "127.0.0.1", 
   });
 
   const shutdown = () => {
+    outbox.stop();
     github.stop();
     clearInterval(heartbeat);
     for (const client of clients) client.end();

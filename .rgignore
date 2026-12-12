@@ -1,0 +1,4 @@
+# Exclude large historical archives and local caches from default repo searches (rg / fd / agent glob).
+# Specific files inside tasks/archive/ can still be read directly by explicit path.
+tasks/archive/
+.zstack-cache/
