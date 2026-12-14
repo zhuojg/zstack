@@ -16,7 +16,7 @@ pub fn fixture() -> Result<TempDir> {
     fs::create_dir_all(dir.path().join("tasks/active"))?;
     for file in [
         "scripts/zstack",
-        "scripts/board-core.mjs",
+        "scripts/zstackd",
         "schemas/worker-receipt.schema.json",
         "schemas/task-state.schema.json",
     ] {

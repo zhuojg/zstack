@@ -182,10 +182,12 @@ pub fn append(root: &Path, path: &str, row: &V) -> Result<String> {
     raw.push('\n');
     Ok(raw)
 }
+
 pub fn change(app: &App, v: &V, create: bool) -> Result<()> {
     ensure!(app.write, "read-only");
     let _lock = app.sync_locked()?;
-    change_inner(app, v, create, false)
+    change_inner(app, v, create, false)?;
+    Ok(())
 }
 pub fn change_cli(app: &App, v: &V, create: bool) -> Result<()> {
     change_inner(app, v, create, true)

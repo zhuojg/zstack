@@ -8,12 +8,12 @@ Rust crate 位于 `zstack/zstackd/`。以下命令从 zstack 仓库根目录执�
 
 ```sh
 cargo build --release --locked --manifest-path zstackd/Cargo.toml
-./scripts/zstackd serve --port 4391
+./scripts/zstack serve
 ```
 
-打开 `http://127.0.0.1:4391`。Node 看板继续使用 4390。需要动态端口且不访问 GitHub 时，执行 `./scripts/zstackd serve --port 0 --no-github-poll`，打开终端输出的回环 URL。
+打开 `http://127.0.0.1:4390`。需要动态端口且不访问 GitHub 时，执行 `./scripts/zstackd serve --port 0 --no-github-poll`，打开终端输出的回环 URL。
 
-`scripts/zstackd` 运行 `zstackd/target/release/zstackd`，默认把脚本所在仓库作为 `--root`，也接受显式指定的根目录。默认索引为 `<root>/.zstack-cache/zstack.db`。同一根目录的 CLI 和服务应共用默认库，或统一指定同一个 `--db`。数据库绑定规范化后的单一根目录，包含收据和历史记录，按源数据同等保护。
+公开命令通过 `scripts/zstack` 或 `scripts/zstackd` 运行 `zstackd/target/release/zstackd`，默认把脚本所在仓库作为 `--root`，也接受显式指定的根目录。默认索引为 `<root>/.zstack-cache/zstack.db`。同一根目录的 CLI 和服务应共用默认库，或统一指定同一个 `--db`。数据库绑定规范化后的单一根目录，包含收据和历史记录，按源数据同等保护。
 
 | 启动选项 | 首次导入 / Sync Now | 文件变动 | GitHub |
 | --- | --- | --- | --- |
@@ -52,7 +52,7 @@ cargo build --release --locked --manifest-path zstackd/Cargo.toml
 
 ## 在隔离副本写入
 
-只复制任务和项目，避免复制 webhook 配置或缓存。不要让 Node 和 Rust 同时改写任务文件。Rust CLI 可与同根目录的 Rust 写服务并用。
+只复制任务和项目，避免复制 webhook 配置或缓存。避免同时运行多个任务写服务。Rust CLI 可与同根目录的 Rust 写服务并用。
 
 ```sh
 copy="$(mktemp -d /tmp/zstackd-write.XXXXXX)"
@@ -88,9 +88,11 @@ env -u ZSTACK_WEBHOOK_URL -u ZSTACK_WEBHOOK_SECRET \
 
 守护进程继承命令环境，端口依次取 `--port`、`ZSTACK_BOARD_PORT`、4390。0 表示动态端口。默认只读，需显式 `--write` 启用投递。启动检查 `/health` 和 PID，停止前验证进程锁与身份，发送 SIGTERM。重启沿用端口、数据库与运行选项。状态、锁与日志使用 `.zstack-cache/zstackd-daemon.{json,lock,log}`，不注册 launchd。直接运行的 `serve` 由启动它的进程管理。SIGTERM 会等待进行中的投递记录结果，再释放服务锁。
 
+macOS 上可用 `daemon install --dry-run` 预览登录服务配置。`daemon install` 注册可写的回环服务，`daemon uninstall` 移除它。使用前先完成旧服务交接。
+
 ## CLI 与迁移
 
-[迁移指南](MIGRATION.md) 列出核心命令、运维边界、只读诊断、并行预览、切换和回退步骤。用 `./scripts/zstackd doctor --json` 可直接检查仓库，无需数据库。其他命令支持全局 `--root` 和 `--db`。
+[迁移指南](MIGRATION.md) 列出核心命令、运维边界、只读诊断、并行预览、切换和回退步骤。用 `./scripts/zstackd doctor --json` 可直接检查仓库，无需数据库。`push-private`、`sync-template` 和 `check-secrets` 也直接读取文件。其余任务命令可使用全局 `--root` 和 `--db`。
 
 `init-task <id> <project> <title> [--phase ...]` 和 `set-phase <id> <phase>` 支持 `--priority P0|P1|P2`、`--kind`、`--severity`、`--owner`、`--bucket`、`--source`、`--depends-on`、`--has-migration [true|false]`、`--release-id`、`--lease-minutes`（正整数）、可重复的 `--pr`、`--next` 或 `--next-step`。Rust 更严格地校验优先级和重复 ID。网页创建与编辑直接更新 state、事件和索引，如需刷新 Markdown，用副本的 `board` 命令。
 
@@ -106,8 +108,9 @@ export CARGO_NET_OFFLINE=true
 cd zstackd
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test --locked
 cargo build --release --locked
 ```
 
-对照测试需要 Node 22.7+。测试优先从父目录读取 zstack 脚本和契约，独立布局回退到同级的 zstack 仓库。测试在临时目录创建示例项目。端到端测试启动真实子进程和回环接收器，验证 SSR、只读限制、Topcoat WebSocket 更新、HMAC 与 inbox。浏览器验收独立执行。测试不会合并 PR、发送真实 T3 指令或切换服务。
+回归测试将 CLI 输出、任务、收据和 Markdown 与迁移前记录的基准逐项对照。发布测试只使用临时 Git 仓库。端到端测试启动真实子进程和回环接收器，验证 SSR、只读限制、Topcoat WebSocket 更新、HMAC 与 inbox。浏览器验收独立执行。测试不会合并 PR、发送真实 T3 指令或切换服务。
+

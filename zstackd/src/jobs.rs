@@ -681,8 +681,10 @@ pub async fn sync(app: &App) -> Result<V> {
     let mut report = json!(Counts::default());
     if app.poller.enabled && cfg["enabled"] == true && Utc::now().timestamp_millis() >= gh.retry_at
     {
+        // A manual sync does not reschedule the background poll.
+        let next = app.poller.status.lock().unwrap()["nextSyncAt"].clone();
         *app.poller.status.lock().unwrap() =
-            json!({"running":true,"nextSyncAt":null,"lastAttemptAt":now()});
+            json!({"running":true,"nextSyncAt":next,"lastAttemptAt":now()});
         app.poller
             .paused
             .store(false, std::sync::atomic::Ordering::Release);
@@ -705,8 +707,7 @@ pub async fn sync(app: &App) -> Result<V> {
             eprintln!("GitHub poll: {e}");
         }
         let retry = (gh.retry_at > Utc::now().timestamp_millis()).then(|| timestamp(gh.retry_at));
-        *app.poller.status.lock().unwrap() =
-            json!({"running":false,"lastError":err,"lastAttemptAt":now(),"retryAt":retry});
+        *app.poller.status.lock().unwrap() = json!({"running":false,"nextSyncAt":next,"lastError":err,"lastAttemptAt":now(),"retryAt":retry});
         report = json!(gh.counts);
     }
     let state = status(app)?;

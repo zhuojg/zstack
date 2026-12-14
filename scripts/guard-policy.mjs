@@ -12,18 +12,10 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 export const ZSTACK_ROOT = path.resolve(__dirname, "..");
 
-function loadEnvProductPrefixes() {
-  const raw = process.env.ZSTACK_FORBIDDEN_PRODUCT_PREFIXES || "";
-  return raw
-    .split(/[:,]/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .map((p) => (p.startsWith("~/") ? path.resolve(process.env.HOME || "", p.slice(2)) : path.resolve(p)));
-}
-
-function escapeRegExp(str) {
-  return str.replace(/[.*+?^$()|[\]\\{}]/g, "\\$&");
-}
+const DEFAULT_FORBIDDEN_PRODUCT_PREFIXES = (process.env.ZSTACK_FORBIDDEN_PRODUCT_PREFIXES || "")
+  .split(/[:,]/).map(s => s.trim()).filter(Boolean)
+  .map(p => p.startsWith("~/") ? path.resolve(process.env.HOME || "", p.slice(2)) : path.resolve(p));
+const escapedRoot = ZSTACK_ROOT.replace(/[.*+?^$()|[\]\\{}]/g, "\\$&");
 
 const PROTECTED_ZSTACK_SUBPATHS = [
   path.join(ZSTACK_ROOT, ".git"),
@@ -34,7 +26,7 @@ const PROTECTED_ZSTACK_SUBPATHS = [
 ];
 
 export function loadRegisteredProductPaths() {
-  const prefixes = new Set(loadEnvProductPrefixes());
+  const prefixes = new Set(DEFAULT_FORBIDDEN_PRODUCT_PREFIXES);
   const projectsDir = path.join(ZSTACK_ROOT, "projects");
   if (!fs.existsSync(projectsDir)) return [...prefixes];
 
@@ -69,7 +61,7 @@ const FORBIDDEN_CMD_PATTERNS = [
   { re: /(?:^|[;&|()]\s*|\s)(?:kubectl|helm|terraform|docker|docker-compose|ssh|scp|psql|mysql|redis-cli)\b/, label: "infrastructure/prod CLI" },
   { re: /\bgh\s+pr\s+merge\b/, label: "direct PR merge via gh" },
   { re: /\bgit\s+push\b/, label: "direct git push" },
-  { re: new RegExp("\\bgit\\s+-C\\s+(?!\\.\\/|['\\\"]?" + escapeRegExp(ZSTACK_ROOT) + ")"), label: "git -C targeting external repository" },
+  { re: new RegExp("\\bgit\\s+-C\\s+(?!\\./|['\"]?" + escapedRoot + "(?:/|['\"\\s]|$))"), label: "git -C targeting external repository" },
   { re: /(?:^|[;&|()]\s*|\s)(?:bash|sh|zsh|python3?|node)\s+-(?:c|e)\b/, label: "inline shell/script execution (potential guardrail bypass)" },
 ];
 

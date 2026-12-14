@@ -1,0 +1,2 @@
+zstackd/vendor/** linguist-vendored
+zstackd/Cargo.lock linguist-generated

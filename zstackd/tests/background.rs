@@ -814,7 +814,6 @@ async fn direct_serve_excludes_second_server_and_drains_external_post_on_term() 
     Ok(())
 }
 
-
 #[tokio::test]
 async fn dashboard_action_kinds_and_manual_retry() -> Result<()> {
     let r = Root::new()?;
@@ -881,5 +880,87 @@ async fn dashboard_action_kinds_and_manual_retry() -> Result<()> {
     assert_eq!(row["action"]["delivery"], "t3-webhook");
     assert_eq!(row["action"]["delivery_attempts"], 1);
     assert_eq!(post(&retry, json!({})).await?.status(), 409);
+    Ok(())
+}
+
+#[test]
+fn daemon_install_dry_run_renders_loopback_plist_without_registering() -> Result<()> {
+    let r = Root::new()?;
+    let out = r
+        .cmd()
+        .args(["install", "--port", "4398", "--dry-run"])
+        .output()?;
+    assert!(out.status.success(), "{out:?}");
+    let plist = String::from_utf8(out.stdout)?;
+    for required in [
+        "dev.zstack.daemon",
+        "<key>KeepAlive</key><true/>",
+        "<key>RunAtLoad</key><true/>",
+        "127.0.0.1",
+        "4398",
+        "daemon.log",
+        "<key>HOME</key>",
+        "<key>PATH</key>",
+        "--root",
+        "--write",
+        "<string>serve</string>",
+    ] {
+        assert!(plist.contains(required), "{required}");
+    }
+    assert!(!r.0.path().join("Library").exists());
+    if cfg!(target_os = "macos") {
+        let file = r.0.path().join("test.plist");
+        fs::write(&file, plist)?;
+        assert!(
+            Command::new("/usr/bin/plutil")
+                .arg("-lint")
+                .arg(file)
+                .output()?
+                .status
+                .success()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn completed_tasks_stop_polling_and_manual_failure_keeps_next_sync() -> Result<()> {
+    let r = Root::new()?;
+    r.write("tasks/active/demo-task/state.json",&json!({"task_id":"demo-task","project_slug":"demo","phase":"completed","pull_request":{"url":"https://github.com/owner/repo/pull/2","head_sha":"a".repeat(40)}}).to_string())?;
+    let base = r.start()?;
+    sync(&base).await?;
+    let calls = fs::read_to_string(r.0.path().join("calls"))?;
+    assert!(
+        !calls.contains("issues/2/") && !calls.contains("pulls/2/"),
+        "{calls}"
+    );
+    let status = || async {
+        Ok::<V, anyhow::Error>(
+            client()
+                .get(format!("{base}/api/github/status"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?,
+        )
+    };
+    let next = status().await?["nextSyncAt"].clone();
+    assert!(next.is_string());
+    fs::remove_file(r.0.path().join("list.etag"))?;
+    let failed = client()
+        .post(format!("{base}/api/github/sync"))
+        .json(&json!({}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<V>()
+        .await?;
+    assert_eq!(failed["state"], "degraded", "{failed}");
+    assert!(failed["error"].is_string());
+    let after = status().await?;
+    assert_eq!(after["nextSyncAt"], next);
+    r.page("list", json!([]))?;
+    assert_eq!(sync(&base).await?["state"], "active");
     Ok(())
 }

@@ -79,6 +79,22 @@ fn matches_rule(i: usize, re: &Regex, line: &str) -> bool {
     })
 }
 pub fn scan(root: &Path, paths: &[PathBuf]) -> Result<V> {
+    let mut report = full_scan(root, paths)?;
+    let clean = report["hits"] == json!([]);
+    if clean {
+        return Ok(json!({"ok":true,"scanned_files": report["scanned_files"],"hits":[]}));
+    }
+    Ok(json!({"ok":false,"hits":report["hits"].take()}))
+}
+
+pub fn rules() -> Result<Vec<Regex>> {
+    Ok(RULES
+        .iter()
+        .map(|(_, r)| Regex::new(r))
+        .collect::<Result<_, _>>()?)
+}
+
+pub fn full_scan(root: &Path, paths: &[PathBuf]) -> Result<V> {
     let mut dirs = vec![];
     let mut files = vec![];
     if paths.is_empty() {
@@ -105,10 +121,7 @@ pub fn scan(root: &Path, paths: &[PathBuf]) -> Result<V> {
         .get()
         .min(12)
         .min(dirs.len().max(1));
-    let rules = RULES
-        .iter()
-        .map(|(_, r)| Regex::new(r))
-        .collect::<Result<Vec<_>, _>>()?;
+    let rules = rules()?;
     let work = std::sync::Mutex::new(dirs);
     let (count, mut hits) = std::thread::scope(|scope| -> Result<_> {
         let mut jobs = vec![];
@@ -149,20 +162,18 @@ pub fn scan(root: &Path, paths: &[PathBuf]) -> Result<V> {
         Ok((count, hits))
     })?;
     hits.sort_by(|a, b| s(&a["file"]).cmp(s(&b["file"])));
-    Ok(if hits.is_empty() {
-        json!({"ok":true,"scanned_files":count,"hits":[]})
-    } else {
-        json!({"ok":false,"hits":hits})
-    })
+    Ok(json!({"scanned_files":count,"hits":hits}))
 }
 
 fn scan_file(root: &Path, file: &Path, rules: &[Regex], hits: &mut Vec<V>) -> Result<()> {
     let rel = file.strip_prefix(root).unwrap_or(file);
-    if rel == Path::new("scripts/zstack") {
-        return Ok(());
-    }
     let data = fs::read(file)?;
-    for (n, line) in String::from_utf8_lossy(&data).lines().enumerate() {
+    scan_text(rel, &String::from_utf8_lossy(&data), rules, hits);
+    Ok(())
+}
+
+pub fn scan_text(rel: &Path, text: &str, rules: &[Regex], hits: &mut Vec<V>) {
+    for (n, line) in text.lines().enumerate() {
         // Check mandatory literals first. Avoid ten regex passes over every line.
         let mut digits = 0;
         let mobile = line.bytes().any(|b| {
@@ -188,5 +199,4 @@ fn scan_file(root: &Path, file: &Path, rules: &[Regex], hits: &mut Vec<V>) -> Re
             }
         }
     }
-    Ok(())
 }

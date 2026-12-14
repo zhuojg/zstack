@@ -2,7 +2,7 @@ mod common;
 use anyhow::Result;
 use common::*;
 use serde_json::{Value as V, json};
-use std::{fs, process::Command};
+use std::fs;
 use tempfile::TempDir;
 
 fn normalize(text: &str, root: &TempDir) -> String {
@@ -22,19 +22,19 @@ fn receipt() -> V {
 }
 
 #[test]
-fn node_golden_lifecycle() -> Result<()> {
-    let node = fixture()?;
+fn golden_lifecycle() -> Result<()> {
     let rs = fixture()?;
     for name in ["worker-receipt", "task-state"] {
         let file = format!("schemas/{name}.schema.json");
         let contract = |path| -> Result<V> { Ok(serde_json::from_slice(&fs::read(path)?)?) };
         assert_eq!(
-            contract(node.path().join(&file))?,
+            contract(rs.path().join(&file))?,
             contract(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(&file))?,
             "schema drift in {file}"
         );
     }
-    for dir in [&node, &rs] {
+    {
+        let dir = &rs;
         fs::write(dir.path().join("review.json"), receipt().to_string())?;
         fs::write(
             dir.path().join("wrapped.json"),
@@ -46,32 +46,35 @@ fn node_golden_lifecycle() -> Result<()> {
             "```yaml\nid: sample\nverified_at: 2020-01-01\nsummary: a|b\n```\n",
         )?;
     }
+    // Captured from the last Node CLI, with the checkout and clocks normalized.
+    let date = chrono::Utc::now();
+    let golden: Vec<V> = serde_json::from_str(
+        &include_str!("lifecycle.json")
+            .replace("TODAY", &date.format("%Y-%m-%d").to_string())
+            .replace("MONTH", &date.format("%Y-%m").to_string()),
+    )?;
+    let expected = std::cell::RefCell::new(golden.into_iter());
+    let check = |value: &V, label: &str| {
+        let next = expected.borrow_mut().next().unwrap();
+        assert_eq!(*value, next, "{label}");
+    };
     let run = |args: &[&str], code: i32| -> Result<V> {
-        // Node derives ROOT from import.meta.url, so only execute the copied script.
-        let a = Command::new("node")
-            .current_dir(node.path())
-            .arg("scripts/zstack")
-            .args(args)
-            .output()?;
-        let b = rust(&rs).args(args).output()?;
-        let mut results = vec![];
-        for (output, dir) in [(a, &node), (b, &rs)] {
-            assert_eq!(
-                output.status.code(),
-                Some(code),
-                "{args:?} {} {}",
-                String::from_utf8_lossy(&output.stderr),
-                String::from_utf8_lossy(&output.stdout)
-            );
-            let text = normalize(std::str::from_utf8(&output.stdout)?, dir);
-            results.push(if args[0] == "status" && !args.contains(&"--json") {
-                json!(text)
-            } else {
-                serde_json::from_str(&text)?
-            });
-        }
-        assert_eq!(results[0], results[1], "{args:?}");
-        Ok(results.remove(0))
+        let output = rust(&rs).args(args).output()?;
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{args:?} {} {}",
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let text = normalize(std::str::from_utf8(&output.stdout)?, &rs);
+        let value: V = if args[0] == "status" && !args.contains(&"--json") {
+            json!(text)
+        } else {
+            serde_json::from_str(&text)?
+        };
+        check(&value, &args.join(" "));
+        Ok(value)
     };
     let compare = |file: &str| -> Result<()> {
         let read = |root: &TempDir| -> Result<V> {
@@ -88,7 +91,7 @@ fn node_golden_lifecycle() -> Result<()> {
                 json!(text)
             })
         };
-        assert_eq!(read(&node)?, read(&rs)?, "{file}");
+        check(&read(&rs)?, file);
         Ok(())
     };
     run(
@@ -234,7 +237,8 @@ fn node_golden_lifecycle() -> Result<()> {
     moved["status"] = json!("pass");
     moved["findings"] = json!([]);
     moved["git_evidence"]["head_sha"] = json!("b".repeat(40));
-    for dir in [&node, &rs] {
+    {
+        let dir = &rs;
         fs::write(dir.path().join("moved.json"), moved.to_string())?;
     }
     run(
@@ -258,7 +262,8 @@ fn node_golden_lifecycle() -> Result<()> {
     run(&["reindex"], 0)?;
     compare("memory/INDEX.md")?;
     run(&["check-secrets"], 0)?;
-    for dir in [&node, &rs] {
+    {
+        let dir = &rs;
         fs::write(
             dir.path().join("tasks/fake"),
             format!("ghp_{}", "a".repeat(26)),
@@ -274,6 +279,7 @@ fn node_golden_lifecycle() -> Result<()> {
     }
     compare("tasks/BOARD.md")?;
     run(&["active"], 0)?;
+    assert!(expected.borrow_mut().next().is_none());
     Ok(())
 }
 
@@ -377,5 +383,101 @@ fn stdin_review_conflict_and_rebind() -> Result<()> {
     let reviewers = t["threads"]["reviewers"].as_array().unwrap();
     assert_eq!(reviewers.len(), 1);
     assert!(reviewers[0].get("callback_expected").is_none());
+    Ok(())
+}
+
+#[test]
+fn rejected_and_replayed_receipts_cannot_restore_a_revoked_review() -> Result<()> {
+    let root = fixture()?;
+    let dir = root.path().join("tasks/active/gold-task");
+    let run = |args: &[&str]| rust(&root).args(args).output().unwrap();
+    assert!(
+        run(&["init-task", "gold-task", "example", "review", "--pr", PR])
+            .status
+            .success()
+    );
+    assert!(
+        run(&["bind-thread", "gold-task", "implementer", "author"])
+            .status
+            .success()
+    );
+    let state = || fs::read(dir.join("state.json")).unwrap();
+    let before = state();
+    let mut r = receipt();
+    r["status"] = json!("pass");
+    r["findings"] = json!([]);
+    let ingest = |data: &V, pin: &str| {
+        fs::write(
+            root.path().join("input.json"),
+            json!({"output":data.to_string()}).to_string(),
+        )
+        .unwrap();
+        run(&[
+            "ingest-receipt",
+            "gold-task",
+            data["step_id"].as_str().unwrap(),
+            "--from-file",
+            "input.json",
+            "--bind-role",
+            "reviewer",
+            "--thread-id",
+            "independent",
+            "--head-sha",
+            pin,
+            "--phase",
+            "in_review",
+            "--next-step",
+            "gate",
+            "--pr-url",
+            PR,
+        ])
+    };
+    let mut bad = r.clone();
+    bad["checks"] = json!([{"result":"pass"}]);
+    for rejected in [ingest(&bad, SHA), ingest(&r, &"c".repeat(40))] {
+        assert!(!rejected.status.success());
+        assert_eq!(state(), before);
+        assert!(!dir.join("receipts/review-1.json").exists());
+    }
+    assert!(ingest(&r, SHA).status.success());
+    let saved: V = serde_json::from_slice(&state())?;
+    assert_eq!(saved["pull_request"], json!({"url":PR,"head_sha":SHA}));
+    assert_eq!(saved["next_step"], "gate");
+    let gate = &saved["gates"]["independent_review_pass"];
+    assert_eq!(gate["satisfied"], true);
+    assert_eq!(gate["reviewer_thread_id"], "independent");
+    assert_eq!(gate["verified_head_sha"], SHA);
+    let path = gate["receipt_path"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<V>(&fs::read(root.path().join(path))?)?,
+        r
+    );
+    assert!(
+        run(&[
+            "check-receipt",
+            "gold-task",
+            path,
+            "--pinned-sha",
+            SHA,
+            "--role",
+            "reviewer"
+        ])
+        .status
+        .success()
+    );
+    let mut blocked = r.clone();
+    blocked["status"] = json!("blocked");
+    blocked["step_id"] = json!("review-2");
+    assert!(ingest(&blocked, SHA).status.success());
+    let revoked = state();
+    assert_eq!(
+        serde_json::from_slice::<V>(&revoked)?["gates"]["independent_review_pass"]["satisfied"],
+        false
+    );
+    assert_eq!(
+        serde_json::from_slice::<V>(&ingest(&r, SHA).stdout)?["already_ingested"],
+        true
+    );
+    assert_eq!(revoked, state());
     Ok(())
 }

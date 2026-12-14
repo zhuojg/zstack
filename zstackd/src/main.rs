@@ -5,13 +5,16 @@ mod doctor;
 mod gate;
 mod github;
 mod jobs;
+mod launchd;
 mod memory;
 mod ops;
 mod outbox;
 mod pr;
+mod publish;
 mod schema;
 mod secrets;
 mod status;
+mod template;
 mod ui;
 mod web;
 mod workflow;
@@ -44,6 +47,10 @@ enum Cmd {
     Ops(Box<ops::Command>),
     #[command(subcommand)]
     Daemon(daemon::Action),
+    /// Scan and fast-forward a configured private remote.
+    PushPrivate(publish::Private),
+    /// Export the sanitized public framework, optionally updating its remote.
+    SyncTemplate(template::Options),
     Sync,
     Status {
         #[arg(long)]
@@ -152,23 +159,33 @@ impl App {
 fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
     let root = cli.root.canonicalize()?;
-    ensure!(
-        root.join("tasks").is_dir(),
-        "specify --root with a tasks directory"
-    );
-    if let Cmd::Doctor { json } = cli.cmd {
-        return doctor::run(&root, json);
-    }
-    if let Cmd::Ops(cmd) = &cli.cmd
-        && let ops::Command::CheckSecrets { paths } = cmd.as_ref()
-    {
-        let out = secrets::scan(&root, paths)?;
+    let report = match &cli.cmd {
+        Cmd::PushPrivate(options) => Some(options.run(&root)),
+        Cmd::SyncTemplate(options) => Some(
+            options
+                .run(&root)
+                .unwrap_or_else(|e| serde_json::json!({"ok":false,"error":e.to_string()})),
+        ),
+        Cmd::Ops(cmd) => match cmd.as_ref() {
+            ops::Command::CheckSecrets { paths } => Some(secrets::scan(&root, paths)?),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(out) = report {
         println!("{out:#}");
         return Ok(if out["ok"] == true {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
         });
+    }
+    ensure!(
+        root.join("tasks").is_dir(),
+        "specify --root with a tasks directory"
+    );
+    if let Cmd::Doctor { json } = cli.cmd {
+        return doctor::run(&root, json);
     }
     if let Cmd::Daemon(cmd) = &cli.cmd {
         tokio::runtime::Runtime::new()?.block_on(daemon::run(&root, cmd, cli.db.as_deref()))?;
@@ -228,7 +245,9 @@ fn main() -> Result<ExitCode> {
             let (a,b):(i64,i64)=c.query_row("SELECT count(*) FILTER(WHERE NOT archived),count(*) FILTER(WHERE archived) FROM tasks",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
             println!("active={a} archived={b}")
         }
-        Cmd::Doctor { .. } | Cmd::Daemon(_) => unreachable!(),
+        Cmd::Doctor { .. } | Cmd::Daemon(_) | Cmd::PushPrivate(_) | Cmd::SyncTemplate(_) => {
+            unreachable!()
+        }
         Cmd::Status { all, json } => status::print(&board::rows(&c)?, all, json),
         Cmd::Search { query } => {
             for t in db::search(&c, &query, "", true)? {

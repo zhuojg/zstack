@@ -1,4 +1,4 @@
-//! Per-root process management. Never register or signal the Node LaunchAgent.
+//! Per-root process management and explicit macOS LaunchAgent commands.
 use crate::{V, db, write};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
@@ -17,6 +17,14 @@ const LOCK: &str = ".zstack-cache/zstackd-daemon.lock";
 
 #[derive(Subcommand)]
 pub enum Action {
+    /// Register the writable loopback dashboard as a macOS login service.
+    Install {
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Uninstall,
     Start(Options),
     Stop,
     Status,
@@ -84,7 +92,7 @@ fn running(root: &Path) -> Result<bool> {
     }
 }
 
-async fn health(state: &V) -> Result<V> {
+pub(super) async fn health(state: &V) -> Result<V> {
     let port = state["port"].as_u64().context("missing port")?;
     ensure!((1..=65535).contains(&port), "invalid port");
     let response: V = reqwest::Client::builder()
@@ -207,6 +215,9 @@ async fn start(root: &Path, options: &Options, previous: &V, db: Option<&Path>) 
 }
 
 pub async fn run(root: &Path, cmd: &Action, db: Option<&Path>) -> Result<()> {
+    if crate::launchd::handle(root, cmd).await? {
+        return Ok(());
+    }
     write::safe(root, ".zstack-cache")?;
     let cache = root.join(".zstack-cache");
     fs::create_dir_all(&cache)?;
@@ -232,6 +243,7 @@ pub async fn run(root: &Path, cmd: &Action, db: Option<&Path>) -> Result<()> {
         Action::Restart(opts) => start(root, opts, &load(root)?, db).await?,
         Action::Stop => stop(root).await?,
         Action::Status => {}
+        Action::Install { .. } | Action::Uninstall => unreachable!(),
     }
     println!("{}", status(root).await?);
     Ok(())
