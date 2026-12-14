@@ -42,6 +42,21 @@ as `template` so the command can reject aliases of its URL. The JSON result
 includes the local commit, remote branch readback, and scanner results.
 Use `./scripts/zstack sync-template --push` for the sanitized public export.
 
+## Rust dashboard preview
+
+The Rust crate lives in `zstack/zstackd/`. From the zstack root, build it
+and start a read-only preview at `http://127.0.0.1:4391`.
+
+```sh
+cargo build --release --locked --manifest-path zstackd/Cargo.toml
+./scripts/zstackd serve --port 4391
+```
+
+`./scripts/zstackd` defaults to this checkout. Pass `--root <fixture>` to use
+a separate task directory or `--no-github-poll` to avoid GitHub queries when
+serving. The Node CLI and dashboard on port 4390 remain in use. See the
+[Rust guide](zstackd/README.md) and [migration notes](zstackd/MIGRATION.md).
+
 ## Board v2 and background service
 
 Board v2 shows live task, backlog, release, and archive views. Run

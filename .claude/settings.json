@@ -5,8 +5,6 @@
       "Bash(npm *)",
       "Bash(yarn *)",
       "Bash(bun *)",
-      "Bash(cargo *)",
-      "Bash(rustc *)",
       "Bash(kubectl *)",
       "Bash(helm *)",
       "Bash(terraform *)",

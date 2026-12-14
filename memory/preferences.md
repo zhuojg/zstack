@@ -267,3 +267,17 @@ ttl_days: 180
 status: "active"
 superseded_by: null
 ```
+
+```yaml
+id: "mem-pref-0028"
+scope: "global"
+kind: "preference"
+confidence: "verified"
+summary: "平台纯粹性与反过度防御独立审计纪律（2026-12-13 定案）：(1) 每次 PR 评审必须先做平台级批判性思考——严禁为了某个特定应用/控制台页面在平台开放接口里拼装无真实领域绑定关系的聚合接口、UI 专属控制字段（如按钮开关/视图可见性）或单应用特殊逻辑，应用侧应基于真实平台原语自行组合查询；(2) 对近期经过多轮 AI（尤其是 gpt-6.2-sol）评审的 PR 必须单独审查“防御性过高/过度工程”问题（如十几字段 HMAC 游标、冗余中断读包装、猜测性二次复读/并发防线、无必要兼容分支与数千行防御性仪式代码），即使测试全绿也要敢于打回瘦身。"
+source: "user_instruction:2026-12-13"
+created_at: "2026-12-13"
+verified_at: "2026-12-13"
+ttl_days: 180
+status: "active"
+superseded_by: null
+```

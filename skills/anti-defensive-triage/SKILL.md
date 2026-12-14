@@ -18,6 +18,8 @@ Apply this filter whenever triaging Reviewer findings (especially from thorough 
 Before forwarding Reviewer findings to an Implementer (or drafting external PR feedback), classify every finding:
 
 - **Keep & Forward (Real Defects)**:
+  - **Platform purity violations**: App/UI-specific special logic, BFF page aggregations disguised as public platform Open APIs, fake cross-domain endpoints without real underlying bindings, or UI-only flags leaking into platform contracts
+  - **Over-defensive bloat (anti-Sol audit)**: Disproportionate defensive ceremony (over-engineered multi-field HMAC cursors, bespoke abortable read wrappers, speculative cross-layer re-reads/guards, unrequested compat shims) that inflates complexity without proportional domain value
   - Correctness bugs, data corruption, precision loss, or silent error swallowing
   - Real authorization, tenant isolation, or secret-handling flaws
   - Contract, schema, migration-collision, or build/test breakages

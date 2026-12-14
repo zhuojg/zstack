@@ -1,0 +1,33 @@
+[package]
+name = "zstackd"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+form_urlencoded = "1"
+futures-util = "0.3"
+hmac = "0.12"
+notify = "8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+rusqlite = { version = "0.31", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
+tokio = { version = "1", features = ["full"] }
+topcoat = { git = "https://github.com/tokio-rs/topcoat", rev = "2a3ce694b5f9b9f6541c3da79ae163348c1bcea3", default-features = false, features = ["asset","icon","serve","router","view","discover","sse","runtime","anyhow"] }
+regex-lite = "0.1.9"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
+
+[dev-dependencies]
+tokio-tungstenite = "0.29"

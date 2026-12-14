@@ -730,7 +730,7 @@ function cmdWaiveFinding(args) {
   const absReceipt = path.resolve(ROOT, revGate.receipt_path);
   const receipt = JSON.parse(fs.readFileSync(absReceipt, "utf8"));
   const target = (receipt.findings || []).find((f) => f.id === findingId);
-  if (!target && !(receipt.status === "needs_human" && (receipt.findings || []).length === 0)) {
+  if (!target && !((receipt.status === "needs_human" || receipt.status === "changes_requested") && (receipt.findings || []).length === 0)) {
     fail(`Finding ${findingId} not found in ${revGate.receipt_path}`);
   }
 
@@ -866,6 +866,7 @@ const SECRET_RULES = [
 function walkFiles(dir, out = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if ([".git", ".zstack-cache", "node_modules"].includes(entry.name)) continue;
+    if (entry.isDirectory() && entry.name === "target") continue;
     const full = path.join(dir, entry.name);
     if (entry.isSymbolicLink()) continue;
     if (entry.isDirectory()) walkFiles(full, out);

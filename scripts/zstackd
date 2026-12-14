@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+ROOT=$(CDPATH= cd -P "$(dirname "$0")/.." && pwd)
+BIN="$ROOT/zstackd/target/release/zstackd"
+if [ ! -x "$BIN" ]; then
+    echo 'Build zstackd: cargo build --release --locked --manifest-path zstackd/Cargo.toml' >&2
+    exit 1
+fi
+
+for arg do
+    case "$arg" in
+        --root|--root=*|--help|-h|--version|-V) exec "$BIN" "$@" ;;
+        --) break ;;
+    esac
+done
+exec "$BIN" --root "$ROOT" "$@"

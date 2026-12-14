@@ -65,7 +65,7 @@ export function resolveMaybeRelative(p) {
 }
 
 const FORBIDDEN_CMD_PATTERNS = [
-  { re: /(?:^|[;&|()]\s*|\s)(?:pnpm|npm|npx|yarn|bun|cargo|rustc|pytest|vitest|jest|tsc|tsrs)\b/, label: "product build/test toolchain" },
+  { re: /(?:^|[;&|()]\s*|\s)(?:pnpm|npm|npx|yarn|bun|pytest|vitest|jest|tsc|tsrs)\b/, label: "product build/test toolchain" },
   { re: /(?:^|[;&|()]\s*|\s)(?:kubectl|helm|terraform|docker|docker-compose|ssh|scp|psql|mysql|redis-cli)\b/, label: "infrastructure/prod CLI" },
   { re: /\bgh\s+pr\s+merge\b/, label: "direct PR merge via gh" },
   { re: /\bgit\s+push\b/, label: "direct git push" },

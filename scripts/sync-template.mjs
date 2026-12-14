@@ -34,6 +34,8 @@ const WHITELIST_ENTRIES = [
   "schemas",
   "scripts",
   "tests",
+  "rust-toolchain.toml",
+  "zstackd",
   ".agents",
   ".claude",
   ".codex",
@@ -235,7 +237,7 @@ function transformReadme(content) {
 function sanitizeText(relPath, content, replacements) {
   // Omit explicitly private integration sections before applying the ordinary leak gate.
   let out = content.replace(/^[ \t]*(?:\/\/|\*|<!--) @zstack-private-start(?: -->)?\n[\s\S]*?^[ \t]*(?:\/\/|\*|<!--) @zstack-private-end(?: -->)?\n/gm, "");
-  if (relPath === "schemas/task-state.schema.json") {
+  if (relPath === "schemas/task-state.schema.json" || relPath === "zstackd/schemas/task-state.schema.json") {
     const schema = JSON.parse(out);
     for (const [key, definition] of Object.entries(schema.properties)) {
       if (definition.$comment === "@zstack-private") delete schema.properties[key];
@@ -306,6 +308,7 @@ function copyWhitelistedEntry(root, destRoot, relEntry, replacements, exportedFi
     for (const entry of fs.readdirSync(srcPath, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       if ([".git", ".zstack-cache", "node_modules", ".DS_Store"].includes(entry.name)) continue;
       const childRel = path.posix.join(relEntry.split(path.sep).join("/"), entry.name);
+      if (childRel === "zstackd/target") continue;
       copyWhitelistedEntry(root, destRoot, childRel, replacements, exportedFiles);
     }
     return;

@@ -26,9 +26,15 @@ prefix_rule(
     justification = "searching zstack policies, tasks, and memory",
 )
 
+prefix_rule(
+    pattern = ["cargo"],
+    decision = "allow",
+    justification = "building and testing the in-repo zstackd Rust crate",
+)
+
 # Forbid product toolchains, infrastructure, direct pushes, and direct merges
 prefix_rule(
-    pattern = [["pnpm", "npm", "npx", "yarn", "bun", "cargo", "rustc", "pytest", "vitest"]],
+    pattern = [["pnpm", "npm", "npx", "yarn", "bun", "pytest", "vitest"]],
     decision = "forbidden",
     justification = "Orchestrator must not run product build/test toolchains; dispatch a worker thread.",
 )

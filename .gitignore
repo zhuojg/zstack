@@ -1,5 +1,6 @@
 # Local caches & rebuildable indexes
 .zstack-cache/
+zstackd/target/
 doc-fetch-resources/
 *.sqlite
 *.sqlite-wal
